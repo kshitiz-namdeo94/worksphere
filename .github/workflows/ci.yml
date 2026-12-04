@@ -87,3 +87,68 @@ jobs:
           JWT_ACCESS_SECRET: ci-placeholder
           JWT_REFRESH_SECRET: ci-placeholder
           SERVICE_API_KEY: ci-placeholder
+  lint:
+    # Assessment 11: linting. The frontend has an ESLint config
+    # (eslint-config-next) and a `next lint` script. The backend has no
+    # ESLint config and no lint tool is invented for it — its `lint`
+    # script is `tsc --noEmit` (see backend/package.json), so this job
+    # runs the strictest static check each workspace actually has.
+    # Both commands were run locally and pass (frontend `next lint`
+    # exits 0 with 2 react-hooks/exhaustive-deps warnings; backend
+    # `tsc --noEmit` is clean).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - run: npm --workspace frontend run lint
+      - run: npm --workspace backend run lint
+  security:
+    # Assessment 11: dependency / security scans. Best-effort by design:
+    # `npm audit` needs the registry's audit endpoint, which is not
+    # reachable from every network — this VM's registry policy returns
+    # 403 for it (see docs/evidence/step-06-docker.md, section 4) — so
+    # a failed audit must never turn the whole pipeline red. Same for
+    # pip-audit: it is installed on the fly and the step is allowed to
+    # fail. Findings are still visible in the job log; a human reads
+    # them and fixes what matters.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - run: npm audit --audit-level=high
+        continue-on-error: true
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install pip-audit
+        working-directory: analytics
+        continue-on-error: true
+      - run: pip-audit -r requirements.txt
+        working-directory: analytics
+        continue-on-error: true
+  build:
+    # Assessment 11: verify both production builds pass. No build
+    # artifacts are uploaded: the frontend `.next` output is large and
+    # nothing downstream consumes it — there is no registry publish and
+    # no live deploy in this assessment (see docs/DEPLOYMENT.md) — so
+    # uploading it would only burn storage and minutes.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - run: npm --workspace backend run build
+      - run: npm --workspace frontend run build

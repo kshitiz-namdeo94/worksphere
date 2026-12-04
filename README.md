@@ -36,8 +36,11 @@ CI job that runs the integration tests against a real postgres:16.
 > `delivery` endpoint and a benchmark), Docker Compose with local-dev and
 > production-like environments (live reload via override, restart policies
 > + resource limits via prod file, named storage volume, per-service
-> `.dockerignore`, recorded image digests), CI (including a
-> postgres-integration job and compose config validation). Not yet built:
+> `.dockerignore`, recorded image digests), CI (typecheck + tests +
+> postgres-integration + lint + security scans + production-build checks
+> + Docker builds with compose config validation, plus a manual deploy
+> skeleton with a production approval gate — see "CI" and "Deploy"
+> below). Not yet built:
 > production deployment. That is a later assessment — it is omitted, not
 > mocked.
 
@@ -228,13 +231,39 @@ Rate limits: auth routes 20 requests / 15 min / IP, other API routes
 Refresh tokens belong to a family: replaying an already-rotated token
 revokes the whole family and logs a `refresh_token_reuse` event.
 
+## CI
+
+GitHub Actions, `.github/workflows/ci.yml`, runs on every push and pull
+request. Full job map, including what each job checks and when it runs:
+`docs/DEPLOYMENT.md`.
+
+| Job | What it checks |
+|---|---|
+| `backend` | Backend typecheck + Jest/Supertest suite |
+| `python` | Analytics pytest suite |
+| `frontend-typecheck` | Frontend typecheck |
+| `postgres-integration` | Backend suite against a real postgres:16 service container |
+| `docker-build` | Compose config validation (base + prod) + `docker compose build`; needs `backend` + `python` |
+| `lint` | Frontend `next lint`; backend `lint` (= `tsc --noEmit` — the backend has no ESLint config, so no lint tool is invented for it) |
+| `security` | `npm audit --audit-level=high` + Python `pip-audit`; best-effort (`continue-on-error`), so a failed scan never turns the pipeline red |
+| `build` | Backend + frontend production builds; no artifacts are uploaded (nothing downstream consumes them — no registry publish, no live deploy) |
+
 ## Deploy
 
-See Step 1 scope: deployment is Assessment 14. For now, CI builds the
-Docker images (`docker compose build` / GitHub Actions `ci.yml`).
-Production must: set real secrets via the host's secret manager (never
-in git), use HTTPS + reverse proxy, keep Postgres/Redis on the internal
-network, and verify a backup restore before going live.
+Deployment is a **gated skeleton, not a live deployment** — see
+`docs/DEPLOYMENT.md` for the release/rollback procedure.
+`.github/workflows/deploy.yml` is manual-only (`workflow_dispatch`):
+`deploy-staging` prints the deployment checklist and validates the
+production compose config (placeholder secrets, like CI), and
+`deploy-production` runs after it under the GitHub `production`
+environment, so a reviewer must approve before it runs. Neither job
+deploys anything — there is no hosting provider, domain, registry, or
+credential in the repo, and no registry publishing is set up. A live
+deployment is Assessment 14. For now, CI builds the Docker images
+(`docker compose build` / GitHub Actions `ci.yml`). Production must:
+set real secrets via the host's secret manager (never in git), use
+HTTPS + reverse proxy, keep Postgres/Redis on the internal network,
+and verify a backup restore before going live.
 
 ## API docs
 

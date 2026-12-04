@@ -1,0 +1,10 @@
+# WorkSphere code owners
+#
+# Every file in the repo has a required reviewer: the project owner.
+# GitHub requests a review from the matching owner(s) whenever a pull
+# request touches those paths. This file alone does not protect `main` —
+# see docs/BRANCH_PROTECTION.md for the branch protection rule that has
+# to be turned on in the GitHub UI.
+
+# Default owner for everything.
+* @kshitiz-namdeo94

@@ -1,0 +1,75 @@
+# Deploy — gated skeleton, NOT a live deployment (Assessment 11, Step 7)
+#
+# This workflow deploys nothing. It is a manual-only skeleton that
+# validates the production compose config and prints the deployment
+# checklist, so the release process exists and is reviewable before
+# Assessment 14 wires up a real host. There is no hosting provider,
+# domain, registry, or credential in this file — none is invented.
+#
+# - Staging: runs only when a maintainer dispatches it by hand
+#   (Actions tab -> Deploy -> Run workflow). It prints the checklist
+#   and validates `docker-compose.yml` + `docker-compose.prod.yml`
+#   with placeholder secrets, exactly like the CI docker-build job.
+# - Production: runs after staging, under the `production` GitHub
+#   environment, so GitHub asks a designated reviewer to approve
+#   before the job runs. It performs the same validation and prints
+#   the rollback note. It still deploys nothing.
+#
+# A live deployment (real host, TLS, managed secrets, verified
+# backups, monitoring) is Assessment 14 — see docs/DEPLOYMENT.md.
+name: Deploy
+
+on:
+  workflow_dispatch:
+
+jobs:
+  deploy-staging:
+    # Manual dispatch only — this workflow has no push/pull_request
+    # trigger, and the condition below makes the intent explicit.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deployment checklist
+        run: |
+          echo "== WorkSphere staging deployment checklist =="
+          echo "1. CI is green on the commit being released (see the CI workflow)."
+          echo "2. Migrations 001-003 are additive only, so no down-migration is needed."
+          echo "3. Real secrets are set in the host's secret manager, never in git."
+          echo "4. This job validates the prod compose config only — it deploys nothing."
+          echo "   A live staging deploy is Assessment 14."
+      - name: Validate production compose config
+        run: docker compose -f docker-compose.yml -f docker-compose.prod.yml config -q
+        env:
+          JWT_ACCESS_SECRET: ci-placeholder
+          JWT_REFRESH_SECRET: ci-placeholder
+          SERVICE_API_KEY: ci-placeholder
+      - name: Result
+        run: echo "Staging validation passed. No deployment was performed."
+
+  deploy-production:
+    needs: [deploy-staging]
+    # Manual dispatch only, and only after staging validation passed.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    # Approval gate: GitHub pauses this job until a reviewer approves
+    # it in the `production` environment. Configure the environment
+    # (Settings -> Environments -> production -> Required reviewers)
+    # before relying on this; with no reviewers configured the gate
+    # does nothing.
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate production compose config
+        run: docker compose -f docker-compose.yml -f docker-compose.prod.yml config -q
+        env:
+          JWT_ACCESS_SECRET: ci-placeholder
+          JWT_REFRESH_SECRET: ci-placeholder
+          SERVICE_API_KEY: ci-placeholder
+      - name: Rollback note
+        run: |
+          echo "== Rollback =="
+          echo "If a release is bad, revert its merge commit and redeploy the"
+          echo "previous tag — migrations 001-003 are additive only, so no"
+          echo "down-migration is needed. Exact commands: docs/DEPLOYMENT.md."
+          echo "No deployment was performed by this job."
