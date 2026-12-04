@@ -1,0 +1,48 @@
+# WorkSphere — LOCAL DEV overrides. Auto-loaded by `docker compose up`
+# (Compose always reads docker-compose.override.yml next to
+# docker-compose.yml); for local development ONLY, never for production.
+# Run production-like with: docker compose -f docker-compose.yml -f docker-compose.prod.yml up
+#
+# Dev-mode notes:
+# - api/worker run from TypeScript source via `tsx watch` (the production
+#   image runs compiled dist/ and has devDependencies pruned, so tsx is
+#   NOT in the image). The dev command installs tsx once into the
+#   anonymous /app/node_modules volume on first start; it never touches
+#   the host checkout (--no-save --no-package-lock).
+# - web runs `next dev`; same story — tailwindcss/postcss/typescript are
+#   devDependencies pruned from the production image, so the dev command
+#   installs them once into the anonymous /app/node_modules volume.
+# - analytics runs uvicorn --reload; uvicorn is a runtime dependency,
+#   so no install step is needed there.
+# - Source directories are bind-mounted over /app so edits reload live;
+#   anonymous volumes keep the container's node_modules/.next from being
+#   shadowed by the host checkout (which has no node_modules/.next).
+
+services:
+  api:
+    command: ["sh", "-c", "npm install --no-save --no-package-lock --no-audit --no-fund tsx >/dev/null 2>&1; exec npx tsx watch src/index.ts"]
+    environment:
+      NODE_ENV: development
+    volumes:
+      - ./backend:/app
+      - /app/node_modules
+  worker:
+    command: ["sh", "-c", "npm install --no-save --no-package-lock --no-audit --no-fund tsx >/dev/null 2>&1; exec npx tsx watch src/worker.ts"]
+    environment:
+      NODE_ENV: development
+    volumes:
+      - ./backend:/app
+      - /app/node_modules
+  web:
+    command: ["sh", "-c", "npm install --no-save --no-package-lock --no-audit --no-fund >/dev/null 2>&1; exec npm run dev"]
+    environment:
+      NODE_ENV: development
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+      - /app/.next
+  analytics:
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+    volumes:
+      - ./analytics:/app
+  # db and redis are unchanged in dev.

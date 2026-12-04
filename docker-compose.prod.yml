@@ -1,0 +1,55 @@
+# WorkSphere — PRODUCTION-LIKE overrides.
+# Use with: docker compose -f docker-compose.yml -f docker-compose.prod.yml up
+# (the dev override is NOT loaded when -f files are given explicitly.)
+#
+# What this file does: restart policies and documented resource limits
+# on top of the base stack. Local attachment storage already lives in
+# the named storage_data volume in the BASE file (api + worker,
+# STORAGE_DIR=/app/storage), so it is not repeated here.
+#
+# What a real production deploy STILL needs and does NOT get here:
+# - HTTPS / reverse proxy (TLS termination, e.g. Caddy/nginx/Cloudflare)
+# - Managed secrets (a secret manager, NOT a .env file on disk)
+# - Backups of Postgres + storage, with restore VERIFIED by a drill
+# - Monitoring, alerting and log aggregation
+# Those are Assessment 14, not built here. Do not point this stack at
+# real users or real data as-is.
+#
+# Resource limits note: Compose `deploy.resources` limits are documented
+# intent here — under plain `docker compose up` some deploy fields only
+# take effect under Swarm. They are kept anyway so the intended ceiling
+# for each service is recorded in one place.
+
+services:
+  db:
+    restart: unless-stopped
+  redis:
+    restart: unless-stopped
+  api:
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 512M
+  worker:
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 256M
+  analytics:
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 512M
+  web:
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 512M

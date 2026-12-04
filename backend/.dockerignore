@@ -1,0 +1,14 @@
+# WorkSphere backend — build context exclusions.
+# The Dockerfile only COPYs package.json + package-lock.json, tsconfig.json
+# and src/, so everything else is excluded to keep the context small and
+# to make sure no host .env, build output or test file ever lands in the image.
+node_modules
+dist
+.env
+.env.*
+*.test.ts
+tests/
+coverage/
+.git
+.gitignore
+*.md

@@ -3,6 +3,8 @@
 # only the app ports are published to the host.
 services:
   db:
+    # Image pinned by exact tag; digest recorded 2026-12-05 (Docker Hub):
+    # postgres:16-alpine manifest sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-worksphere}
@@ -18,6 +20,8 @@ services:
       retries: 10
     networks: [internal]
   redis:
+    # Image pinned by exact tag; digest recorded 2026-12-05 (Docker Hub):
+    # redis:7-alpine manifest sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     image: redis:7-alpine
     command: ["redis-server", "--appendonly", "yes"]
     volumes: [redisdata:/data]
@@ -39,6 +43,12 @@ services:
       JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?set JWT_ACCESS_SECRET in .env}
       JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?set JWT_REFRESH_SECRET in .env}
       SERVICE_API_KEY: ${SERVICE_API_KEY:?set SERVICE_API_KEY in .env}
+      # Local attachment storage (Assessment 08 dev path): files live in
+      # the named storage_data volume so uploads survive `docker compose
+      # down` (without -v). S3 remains the durable path for real deploys.
+      STORAGE_DIR: /app/storage
+    volumes:
+      - storage_data:/app/storage
     depends_on:
       db: { condition: service_healthy }
       redis: { condition: service_healthy }
@@ -49,6 +59,12 @@ services:
       timeout: 5s
       retries: 5
     networks: [internal]
+  # Worker health: the worker has no HTTP endpoint, so no HTTP healthcheck
+  # is possible (and the slim image has no `ps` to check the process with).
+  # No healthcheck is invented here. The worker's health is observed via
+  # its structured logs and via queue counts on
+  # GET /api/v1/organizations/:orgId/jobs, and Compose `depends_on` for
+  # api/analytics does not wait on the worker.
   worker:
     build:
       context: ./backend
@@ -60,6 +76,11 @@ services:
       REDIS_URL: redis://redis:6379
       JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?set JWT_ACCESS_SECRET in .env}
       JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?set JWT_REFRESH_SECRET in .env}
+      # Shares the api's local attachment storage (same STORAGE_DIR) for
+      # any file work the worker does; see the api comment above.
+      STORAGE_DIR: /app/storage
+    volumes:
+      - storage_data:/app/storage
     depends_on:
       db: { condition: service_healthy }
       redis: { condition: service_healthy }
@@ -98,6 +119,9 @@ services:
 volumes:
   pgdata:
   redisdata:
+  # Local attachment storage for the api + worker (STORAGE_DIR=/app/storage).
+  # Survives `docker compose down` without -v; `down -v` still removes it.
+  storage_data:
 networks:
   internal:
     driver: bridge

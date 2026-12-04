@@ -68,6 +68,20 @@ jobs:
     needs: [backend, python]
     steps:
       - uses: actions/checkout@v4
+      # Validate the compose files before building. No second full build
+      # with the prod override: it rebuilds the same images (only runtime
+      # config — command/volumes/restart/limits — differs), so config
+      # validation of both files is the right check.
+      - run: docker compose config -q
+        env:
+          JWT_ACCESS_SECRET: ci-placeholder
+          JWT_REFRESH_SECRET: ci-placeholder
+          SERVICE_API_KEY: ci-placeholder
+      - run: docker compose -f docker-compose.yml -f docker-compose.prod.yml config -q
+        env:
+          JWT_ACCESS_SECRET: ci-placeholder
+          JWT_REFRESH_SECRET: ci-placeholder
+          SERVICE_API_KEY: ci-placeholder
       - run: docker compose build
         env:
           JWT_ACCESS_SECRET: ci-placeholder

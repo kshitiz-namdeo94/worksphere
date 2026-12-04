@@ -1,0 +1,12 @@
+# WorkSphere analytics — build context exclusions.
+# The Dockerfile only COPYs requirements.txt and app/, so this mostly
+# shrinks the build context; it also guarantees no host venv, cache,
+# tests or .env ever reach the image.
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+tests/
+.env
+.env.*
+.git

@@ -1,11 +1,11 @@
 # WorkSphere
 
 Multi-Tenant Project Management & Workflow Automation Platform.
-Step 5 third-party integrations — Assessment 08. The API works in-memory
+Step 6 Docker and environments — Assessment 09. The API works in-memory
 when no database is configured, with real PostgreSQL migrations and a
 CI job that runs the integration tests against a real postgres:16.
 
-> **Status:** Step 5. Working: Next.js 14.2.35 frontend (including an
+> **Status:** Step 6. Working: Next.js 14.2.35 frontend (including an
 > Analytics section on the project page showing project health, workload
 > by assignee, cycle time, and delivery, plus live task updates over
 > Socket.IO with a Live/Offline indicator, attachment file upload/download
@@ -33,9 +33,13 @@ CI job that runs the integration tests against a real postgres:16.
 > billing (test mode only; 503 when unconfigured), PostgreSQL schema + seed +
 > migration 003 (webhooks, inbound/stripe event dedup, email outbox,
 > billing columns), FastAPI analytics + streaming Python processor (with a
-> `delivery` endpoint and a benchmark), Docker Compose, CI (including a
-> postgres-integration job). Not yet built: production deployment. That is
-> a later assessment — it is omitted, not mocked.
+> `delivery` endpoint and a benchmark), Docker Compose with local-dev and
+> production-like environments (live reload via override, restart policies
+> + resource limits via prod file, named storage volume, per-service
+> `.dockerignore`, recorded image digests), CI (including a
+> postgres-integration job and compose config validation). Not yet built:
+> production deployment. That is a later assessment — it is omitted, not
+> mocked.
 
 ## Architecture summary
 
@@ -104,11 +108,34 @@ cp .env.example .env   # set JWT_ACCESS_SECRET, JWT_REFRESH_SECRET, SERVICE_API_
 docker compose up --build
 # web http://localhost:3000  api http://localhost:4000/health
 # analytics http://localhost:8000/health
+docker compose down      # keeps volumes, so data + uploads survive
 docker compose down -v   # also removes volumes
 ```
 
-Postgres is **not** published to the host; only the apps are.
-Migrations in `db/migrations/` run on first `db` initialisation.
+This is the **local dev** stack: `docker-compose.override.yml` is
+auto-loaded, so the API/worker run from TypeScript source via `tsx
+watch`, the web runs `next dev`, and analytics runs `uvicorn --reload`
+— edits reload live. (The dev commands install the pruned dev tooling
+once into the container on first start; see the override file.)
+
+Production-like, without the dev override:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up --build
+```
+
+That adds `restart: unless-stopped` and resource limits. It is still
+**not** a real production deploy: HTTPS/reverse proxy, managed
+secrets, verified backups, and monitoring are Assessment 14 — see
+`docs/evidence/step-06-docker.md` for the full audit and the list of
+what is still missing.
+
+Postgres and Redis are **not** published to the host; only the apps
+are (api 4000, analytics 8000, web 3000). All services are
+multi-stage, non-root runtime images with per-service `.dockerignore`
+files; local attachment uploads live in the named `storage_data`
+volume. Migrations in `db/migrations/` run on first `db`
+initialisation.
 Seed (synthetic data only): `docker compose exec db psql -U worksphere -d worksphere -f /docker-entrypoint-initdb.d/../seed.sql`
 or locally: `psql "$DATABASE_URL" -f db/seed.sql`
 

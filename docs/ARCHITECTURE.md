@@ -1,4 +1,4 @@
-# WorkSphere Architecture — Step 4
+# WorkSphere Architecture — Step 6
 
 ## Services and boundaries
 
@@ -138,6 +138,36 @@ webhook is applied.
 **No calendar integration.** Deliberately not built; the outbound
 webhook path is the calendar-adjacent integration (subscribe to task
 events and create calendar entries in the receiving system).
+
+## Environments and Docker (Step 6, Assessment 09)
+
+Three compose files, one base stack. `docker-compose.yml` is the full
+stack (db, redis, api, worker, analytics, web) with production images
+(compiled `dist/`, `NODE_ENV=production`), healthchecks on every
+service except the worker, named volumes (`pgdata`, `redisdata`,
+`storage_data`), and a single `internal` network — only api (4000),
+analytics (8000), and web (3000) publish ports; Postgres and Redis
+never reach the host. `docker-compose.override.yml` is auto-loaded by
+plain `docker compose up` and switches the app services to live-reload
+dev mode (api/worker `tsx watch`, web `next dev`, analytics
+`uvicorn --reload`, source bind-mounted). `docker-compose.prod.yml`
+(explicit `-f` only) adds `restart: unless-stopped` and documented
+resource limits. All images are pinned by exact tag
+(`node:20-alpine`, `python:3.12-slim`, `postgres:16-alpine`,
+`redis:7-alpine`) with manifest digests recorded as comments in the
+Dockerfiles/compose file; no `latest` anywhere. Per-service
+`.dockerignore` files keep `node_modules`, `.next`, `.venv`, `.env`,
+and tests out of the build contexts. Local attachment storage lives
+in the named `storage_data` volume (`STORAGE_DIR=/app/storage` on api
++ worker); S3 is the durable path.
+
+The worker has no HTTP endpoint, so it has no healthcheck — none is
+invented. Its health is observed via structured logs and queue counts
+on `GET /organizations/:orgId/jobs`. What a real production deploy
+still needs (Assessment 14, not built here): HTTPS/reverse proxy,
+managed secrets, verified backups, monitoring/alerting. Full audit
+table, digests, and the honest list of what was never run without
+Docker: `docs/evidence/step-06-docker.md`.
 
 ## Request IDs, logging, health
 

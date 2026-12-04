@@ -1,0 +1,14 @@
+# WorkSphere frontend — build context exclusions.
+# The Dockerfile's `COPY . .` in the build stage must NOT pull in host
+# build output, dependencies or secrets; this file is what stops it.
+# Kept (what the Dockerfile needs): package.json, package-lock.json,
+# app/, components/, lib/, public/, *.config.js, *.json, next-env.d.ts,
+# tsconfig.json.
+node_modules
+.next
+.env
+.env.*
+.git
+.gitignore
+coverage/
+*.tsbuildinfo
