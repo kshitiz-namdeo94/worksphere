@@ -1,0 +1,15 @@
+{
+  "name": "worksphere",
+  "private": true,
+  "version": "0.1.0",
+  "description": "WorkSphere — Multi-Tenant Project Management & Workflow Automation Platform (Step 1 foundation)",
+  "workspaces": ["backend", "frontend"],
+  "scripts": {
+    "dev:api": "npm --workspace backend run dev",
+    "dev:web": "npm --workspace frontend run dev",
+    "test:api": "npm --workspace backend test",
+    "test:analytics": "python3 -m pytest analytics -q",
+    "typecheck:api": "npm --workspace backend run typecheck",
+    "typecheck:web": "npm --workspace frontend run typecheck"
+  }
+}

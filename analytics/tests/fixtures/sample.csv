@@ -1,0 +1,6 @@
+id,title,status,assignee,due_date,created_at,completed_at
+1,Design homepage,in_progress,alice,2026-12-20,2026-12-01,
+2,Write copy,todo,bob,2026-12-25,2026-12-02,
+3,Set up CI,done,bob,2026-12-01,2026-11-20,2026-11-28
+4,Fix login bug,done,alice,2026-11-15,2026-11-10,2026-11-14
+5,Old overdue task,todo,alice,2026-11-01,2026-10-20,

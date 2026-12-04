@@ -1,0 +1,172 @@
+openapi: 3.0.3
+info:
+  title: WorkSphere API
+  version: 0.1.0
+  description: Multi-tenant project management API (Step 1 starter). All routes are under /api/v1.
+servers:
+  - url: http://localhost:4000/api/v1
+tags: [Auth, Organizations, Projects, Tasks]
+components:
+  securitySchemes:
+    bearerAuth: { type: http, scheme: bearer, bearerFormat: JWT }
+  schemas:
+    ApiError:
+      type: object
+      properties:
+        success: { type: boolean, example: false }
+        error:
+          type: object
+          properties:
+            code: { type: string, example: VALIDATION_ERROR }
+            message: { type: string }
+    Pagination:
+      type: object
+      properties:
+        page: { type: integer, example: 1 }
+        limit: { type: integer, example: 20 }
+        total: { type: integer, example: 42 }
+        totalPages: { type: integer, example: 3 }
+    Task:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        organizationId: { type: string, format: uuid }
+        projectId: { type: string, format: uuid }
+        title: { type: string, example: Design homepage }
+        status: { type: string, enum: [todo, in_progress, in_review, done, blocked] }
+        priority: { type: string, enum: [low, medium, high, urgent] }
+        version: { type: integer, example: 1, description: Optimistic-locking version. Send the version you read; a stale version returns 409 STALE_TASK_VERSION. }
+paths:
+  /auth/register:
+    post:
+      tags: [Auth]
+      summary: Register a user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password, fullName]
+              properties:
+                email: { type: string, format: email, example: alice@example.test }
+                password: { type: string, minLength: 8 }
+                fullName: { type: string, example: Alice Example }
+      responses:
+        '201': { description: Created — returns accessToken (15 min), refreshToken, user }
+        '400': { description: Validation error, content: { application/json: { schema: { $ref: '#/components/schemas/ApiError' } } } }
+        '409': { description: Email already registered }
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Log in
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string }
+      responses:
+        '200': { description: Tokens issued }
+        '401': { description: Invalid email or password }
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Rotate a refresh token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refreshToken]
+              properties: { refreshToken: { type: string } }
+      responses:
+        '200': { description: New token pair; the old refresh token is revoked }
+        '401': { description: Invalid or expired refresh token }
+  /organizations:
+    get:
+      tags: [Organizations]
+      security: [{ bearerAuth: [] }]
+      summary: List my organisations
+      responses: { '200': { description: Organisations with my role in each } }
+    post:
+      tags: [Organizations]
+      security: [{ bearerAuth: [] }]
+      summary: Create an organisation (caller becomes org_owner)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, slug]
+              properties:
+                name: { type: string, example: Acme Corp }
+                slug: { type: string, example: acme-corp }
+      responses: { '201': { description: Created } }
+  /organizations/{orgId}/projects:
+    get:
+      tags: [Projects]
+      security: [{ bearerAuth: [] }]
+      summary: List projects in an organisation (paginated)
+      parameters:
+        - { name: orgId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: page, in: query, schema: { type: integer, default: 1 } }
+        - { name: limit, in: query, schema: { type: integer, default: 20 } }
+      responses:
+        '200': { description: Paginated projects, content: { application/json: { schema: { type: object, properties: { success: { type: boolean }, data: { type: array, items: { type: object } }, pagination: { $ref: '#/components/schemas/Pagination' } } } } } }
+        '403': { description: Not a member of this organisation }
+  /projects/{projectId}/tasks:
+    get:
+      tags: [Tasks]
+      security: [{ bearerAuth: [] }]
+      summary: List tasks in a project
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: status, in: query, schema: { type: string, enum: [todo, in_progress, in_review, done, blocked] } }
+        - { name: page, in: query, schema: { type: integer, default: 1 } }
+        - { name: limit, in: query, schema: { type: integer, default: 20 } }
+      responses: { '200': { description: Paginated tasks }, '403': { description: Not a member } }
+    post:
+      tags: [Tasks]
+      security: [{ bearerAuth: [] }]
+      summary: Create a task
+      parameters: [{ name: projectId, in: path, required: true, schema: { type: string, format: uuid } }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title]
+              properties:
+                title: { type: string }
+                description: { type: string }
+                status: { type: string, enum: [todo, in_progress, in_review, done, blocked] }
+                priority: { type: string, enum: [low, medium, high, urgent] }
+      responses: { '201': { description: Created, version 1 } }
+  /tasks/{taskId}:
+    patch:
+      tags: [Tasks]
+      security: [{ bearerAuth: [] }]
+      summary: Update a task (optimistic locking)
+      parameters: [{ name: taskId, in: path, required: true, schema: { type: string, format: uuid } }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [version]
+              properties:
+                title: { type: string }
+                status: { type: string, enum: [todo, in_progress, in_review, done, blocked] }
+                version: { type: integer, example: 1, description: Version read by the client }
+      responses:
+        '200': { description: Updated, version incremented }
+        '409': { description: STALE_TASK_VERSION — reload and retry }
