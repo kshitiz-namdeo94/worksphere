@@ -7,13 +7,17 @@ import { errorHandler } from './errors';
 import { apiRateLimiter, authRateLimiter } from './middleware/rateLimit';
 import { accessLog, requestId } from './middleware/requestId';
 import { authRoutes } from './routes/auth';
+import { analyticsRoutes } from './routes/analytics';
 import { orgRoutes } from './routes/organizations';
 import { projectRoutes } from './routes/projects';
+import { createAnalyticsClient, type AnalyticsClient } from './services/analytics';
 
 export interface AppOptions {
   /** Override the rate limits (tests use small limits to trigger 429 quickly). */
   authRateLimit?: { max: number; windowMs: number };
   apiRateLimit?: { max: number; windowMs: number };
+  /** Override the analytics client (tests pass a fake); defaults to the real FastAPI client. */
+  analyticsClient?: AnalyticsClient;
 }
 
 export function createApp(store: Store, options: AppOptions = {}): Express {
@@ -38,6 +42,9 @@ export function createApp(store: Store, options: AppOptions = {}): Express {
 
   app.use('/api/v1/auth', authLimit, authRoutes(store));
   app.use('/api/v1/organizations', apiLimit, orgRoutes(store));
+  // Analytics lives under the same /organizations prefix; orgRoutes has no
+  // /:orgId/analytics/* route, so requests fall through to this router.
+  app.use('/api/v1/organizations', apiLimit, analyticsRoutes(store, options.analyticsClient ?? createAnalyticsClient()));
   app.use('/api/v1', apiLimit, projectRoutes(store));
 
   app.use((_req, res) => res.status(404).json({ success: false, error: { code: 'NOT_FOUND', message: 'Route not found' } }));

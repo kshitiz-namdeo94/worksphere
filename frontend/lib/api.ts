@@ -26,3 +26,10 @@ export interface OrgWithRole { org: Org; role: string; }
 export interface Project { id: string; organizationId: string; name: string; description?: string; status: string; }
 export interface Task { id: string; title: string; description?: string; status: string; priority: string; version: number; assigneeId?: string | null; dueDate?: string | null; parentTaskId?: string | null; subtasks?: Task[]; }
 export interface Attachment { id: string; taskId: string; fileName: string; storageKey: string; contentType?: string | null; sizeBytes?: number | null; createdAt: string; }
+
+// Analytics responses (Step 3) — proxied from the FastAPI analytics service via the Node API.
+export interface ProjectHealth { total_tasks: number; done_tasks: number; overdue_tasks: number; completion_rate: number; overdue_rate: number; health: string; }
+export interface WorkloadEntry { total: number; done: number; in_progress: number; overdue: number; }
+export interface Workload { by_assignee: Record<string, WorkloadEntry>; }
+export interface CycleTime { count: number; average_days: number | null; median_days: number | null; }
+export interface Delivery { total: number; completed: number; on_time: number; late: number; on_time_rate: number; throughput: { last_7_days: number; last_28_days: number }; average_days: number | null; median_days: number | null; }

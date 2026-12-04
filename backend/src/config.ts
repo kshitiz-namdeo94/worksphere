@@ -8,6 +8,8 @@ export const config = {
   jwtAccessSecret: process.env.JWT_ACCESS_SECRET ?? 'dev-access-secret-change-me',
   jwtRefreshSecret: process.env.JWT_REFRESH_SECRET ?? 'dev-refresh-secret-change-me',
   serviceApiKey: process.env.SERVICE_API_KEY ?? '',
+  /** Base URL of the FastAPI analytics service (Assessment 06). */
+  analyticsUrl: process.env.ANALYTICS_URL ?? 'http://localhost:8000',
   /** Rate limits (requests per 15 minutes, per IP) — see middleware/rateLimit.ts. */
   rateLimitAuthMax: Number(process.env.RATE_LIMIT_AUTH_MAX ?? 20),
   rateLimitApiMax: Number(process.env.RATE_LIMIT_API_MAX ?? 300),

@@ -1,17 +1,24 @@
 # WorkSphere
 
 Multi-Tenant Project Management & Workflow Automation Platform.
-Step 2 full core API — Assessments 02, 03, 04. The API works in-memory
+Step 3 analytics — Assessments 05, 06. The API works in-memory
 when no database is configured, with real PostgreSQL migrations and a
 CI job that runs the integration tests against a real postgres:16.
 
-> **Status:** Step 2. Working: Next.js 14.2.35 frontend, Express API (auth
+> **Status:** Step 3. Working: Next.js 14.2.35 frontend (including an
+> Analytics section on the project page showing project health, workload
+> by assignee, cycle time, and delivery), Express API (auth
 > with refresh-token reuse detection, orgs, invitations, projects with
 > update/delete + search/sort, milestones, tasks with optimistic locking,
 > search/filter/sort, subtasks, delete, comments, attachment metadata,
-> activity with filters, rate limiting), PostgreSQL schema + seed +
+> activity with filters, rate limiting, plus org-scoped analytics
+> endpoints `GET /organizations/:orgId/analytics/project-health`,
+> `/workload`, `/cycle-time`, `/delivery` proxied from the FastAPI
+> analytics service — 503 `ANALYTICS_UNAVAILABLE` when that service is
+> down), PostgreSQL schema + seed +
 > migration 002 (refresh-token families, search indexes), FastAPI analytics
-> + streaming Python processor, Docker Compose, CI (including a
+> + streaming Python processor (with a `delivery` endpoint and a
+> benchmark), Docker Compose, CI (including a
 > postgres-integration job). Not yet built: real-time (Socket/BullMQ
 > workers beyond a skeleton worker), third-party email/storage/payment
 > integrations, production deployment. Those are later assessments — they
@@ -90,8 +97,13 @@ or locally: `psql "$DATABASE_URL" -f db/seed.sql`
 ```bash
 cd backend && npm test            # Jest + Supertest (23 passed, 4 skipped locally)
 cd analytics && python3 -m pytest -q
+cd analytics && python -m app.processing <input.csv> <output.json>   # streaming CSV -> JSON report
+cd analytics && python -m app.benchmark    # benchmark the streaming processor
 cd frontend && npx tsc --noEmit   # typecheck (Next build: npm run build)
 ```
+
+Analytics test counts and benchmark numbers: see
+`docs/evidence/step-03-analytics.md`.
 
 The 4 skipped backend tests are the Postgres integration suite
 (`backend/tests/postgres.test.ts`): they run only when `DATABASE_URL` is
@@ -116,7 +128,7 @@ network, and verify a backup restore before going live.
 
 ## API docs
 
-- OpenAPI spec (Step 2, v0.2.0): `openapi/openapi.yaml`
+- OpenAPI spec (Step 3, v0.3.0): `openapi/openapi.yaml`
 - Evidence reports: `docs/evidence/step-01-foundation.md`,
-  `docs/evidence/step-02-full-api.md`
+  `docs/evidence/step-02-full-api.md`, `docs/evidence/step-03-analytics.md`
 - FastAPI docs (when running): http://localhost:8000/docs

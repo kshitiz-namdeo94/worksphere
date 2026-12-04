@@ -1,0 +1,36 @@
+{
+  "total_tasks": 5,
+  "done_tasks": 2,
+  "overdue_tasks": 1,
+  "invalid_rows": 0,
+  "completion_rate": 0.4,
+  "by_status": {
+    "in_progress": 1,
+    "todo": 2,
+    "done": 2
+  },
+  "by_assignee": {
+    "alice": 3,
+    "bob": 2
+  },
+  "by_assignee_detail": {
+    "alice": {
+      "total": 3,
+      "done": 1,
+      "completion_rate": 0.3333
+    },
+    "bob": {
+      "total": 2,
+      "done": 1,
+      "completion_rate": 0.5
+    }
+  },
+  "overdue_tasks_list": [
+    {
+      "id": "5",
+      "title": "Old overdue task",
+      "assignee": "alice",
+      "due_date": "2026-11-01"
+    }
+  ]
+}

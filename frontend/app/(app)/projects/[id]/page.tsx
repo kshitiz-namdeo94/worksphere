@@ -1,7 +1,7 @@
 'use client';
 import { useCallback, useEffect, useState } from 'react';
 import { useParams } from 'next/navigation';
-import { apiFetch, type Attachment, type Project, type Task } from '../../../../lib/api';
+import { ApiError, apiFetch, type Attachment, type CycleTime, type Delivery, type Project, type ProjectHealth, type Task, type Workload } from '../../../../lib/api';
 import TaskCard from '../../../../components/TaskCard';
 
 const ATTACHMENT_TYPES = [
@@ -29,6 +29,10 @@ export default function ProjectDetailPage() {
   const [fileName, setFileName] = useState('');
   const [contentType, setContentType] = useState<string>(ATTACHMENT_TYPES[3]);
   const [sizeBytes, setSizeBytes] = useState('');
+  // Analytics (Step 3): org-scoped, fetched once the project (and its org id) is known.
+  const [analytics, setAnalytics] = useState<{ health: ProjectHealth; workload: Workload; cycleTime: CycleTime; delivery: Delivery } | null>(null);
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
+  const [analyticsError, setAnalyticsError] = useState('');
 
   const loadTasks = useCallback(async () => {
     if (!params.id) return;
@@ -51,6 +55,28 @@ export default function ProjectDetailPage() {
 
   // Tasks load once the project is known, and again whenever a filter changes.
   useEffect(() => { if (project) loadTasks().catch((err: Error) => setError(err.message)); }, [loadTasks, project]);
+
+  // Analytics: all four org-scoped endpoints in parallel, once the project is loaded.
+  // A failure (e.g. 503 ANALYTICS_UNAVAILABLE when the analytics service is down)
+  // only shows a friendly note here — the rest of the page keeps working.
+  useEffect(() => {
+    if (!project) return;
+    let cancelled = false;
+    setAnalyticsLoading(true);
+    setAnalyticsError('');
+    setAnalytics(null);
+    Promise.all([
+      apiFetch<ProjectHealth>(`/organizations/${project.organizationId}/analytics/project-health`),
+      apiFetch<Workload>(`/organizations/${project.organizationId}/analytics/workload`),
+      apiFetch<CycleTime>(`/organizations/${project.organizationId}/analytics/cycle-time`),
+      apiFetch<Delivery>(`/organizations/${project.organizationId}/analytics/delivery`),
+    ]).then(([health, workload, cycleTime, delivery]) => {
+      if (!cancelled) setAnalytics({ health, workload, cycleTime, delivery });
+    }).catch((err: Error) => {
+      if (!cancelled) setAnalyticsError(err instanceof ApiError && err.status === 503 ? 'Analytics is currently unavailable — please try again later.' : err.message);
+    }).finally(() => { if (!cancelled) setAnalyticsLoading(false); });
+    return () => { cancelled = true; };
+  }, [project]);
 
   async function loadSelected(taskId: string) {
     setSelectedId(taskId);
@@ -135,6 +161,58 @@ export default function ProjectDetailPage() {
         ))}
       </div>
       {tasks.length === 0 ? <p className="mt-4 text-slate-500">No tasks match these filters.</p> : null}
+
+      <section className="mt-8 rounded border bg-white p-4">
+        <h2 className="text-lg font-semibold">Analytics</h2>
+        {analyticsLoading ? <p className="mt-2 text-sm text-slate-500">Loading analytics…</p> : null}
+        {analyticsError ? <p role="alert" className="mt-2 text-sm text-red-600">{analyticsError} The rest of this page still works.</p> : null}
+        {!analyticsLoading && !analyticsError && analytics ? (
+          <div className="mt-3 space-y-4">
+            <div>
+              <h3 className="font-medium">Project health: {analytics.health.health}</h3>
+              {analytics.health.total_tasks === 0 ? (
+                <p className="mt-1 text-sm text-slate-500">No tasks yet — analytics will appear once tasks are added.</p>
+              ) : (
+                <p className="mt-1 text-sm text-slate-600">
+                  {analytics.health.done_tasks} of {analytics.health.total_tasks} tasks done ({Math.round(analytics.health.completion_rate * 100)}% complete) · {analytics.health.overdue_tasks} overdue
+                </p>
+              )}
+            </div>
+            <div>
+              <h3 className="font-medium">Workload by assignee</h3>
+              {Object.keys(analytics.workload.by_assignee).length === 0 ? (
+                <p className="mt-1 text-sm text-slate-500">No tasks assigned yet.</p>
+              ) : (
+                <ul className="mt-1 space-y-1 text-sm">
+                  {Object.entries(analytics.workload.by_assignee).map(([assignee, w]) => (
+                    <li key={assignee}>{assignee}: {w.total} tasks · {w.done} done · {w.overdue} overdue</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+            <div>
+              <h3 className="font-medium">Cycle time</h3>
+              {analytics.cycleTime.count === 0 ? (
+                <p className="mt-1 text-sm text-slate-500">No completed tasks yet — cycle time will appear once tasks are completed.</p>
+              ) : (
+                <p className="mt-1 text-sm text-slate-600">
+                  Average {analytics.cycleTime.average_days ?? '—'} days · median {analytics.cycleTime.median_days ?? '—'} days · {analytics.cycleTime.count} completed tasks
+                </p>
+              )}
+            </div>
+            <div>
+              <h3 className="font-medium">Delivery</h3>
+              {analytics.delivery.total === 0 ? (
+                <p className="mt-1 text-sm text-slate-500">No tasks yet — delivery stats will appear once tasks are added.</p>
+              ) : (
+                <p className="mt-1 text-sm text-slate-600">
+                  On-time rate {Math.round(analytics.delivery.on_time_rate * 100)}% · {analytics.delivery.completed} completed · {analytics.delivery.late} late · throughput {analytics.delivery.throughput.last_7_days} in the last 7 days, {analytics.delivery.throughput.last_28_days} in the last 28 days
+                </p>
+              )}
+            </div>
+          </div>
+        ) : null}
+      </section>
 
       {selected ? (
         <section className="mt-8 rounded border bg-white p-4">

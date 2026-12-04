@@ -77,6 +77,40 @@ def workload(req: AnalyticsRequest) -> dict:
     return {"success": True, "data": {"by_assignee": by_assignee}}
 
 
+@app.post("/api/v1/analytics/delivery", dependencies=[Depends(require_service_key)])
+def delivery(req: AnalyticsRequest) -> dict:
+    total = len(req.tasks)
+    completed = [t for t in req.tasks if t.status == "done"]
+    on_time = sum(1 for t in completed if t.completed_at and t.due_date and t.completed_at <= t.due_date)
+    late = sum(1 for t in completed if t.completed_at and t.due_date and t.completed_at > t.due_date)
+    completed_count = len(completed)
+    on_time_rate = round(on_time / completed_count, 4) if completed_count else 0.0
+    ref = req.reference_date
+    throughput_7 = sum(1 for t in completed if t.completed_at and 0 <= (ref - t.completed_at).days <= 7)
+    throughput_28 = sum(1 for t in completed if t.completed_at and 0 <= (ref - t.completed_at).days <= 28)
+    cycle_days = [
+        (t.completed_at - t.created_at).days
+        for t in completed
+        if t.completed_at and t.created_at
+    ]
+    if cycle_days:
+        average_days: float | None = round(statistics.mean(cycle_days), 2)
+        median_days: float | None = statistics.median(cycle_days)
+    else:
+        average_days = None
+        median_days = None
+    return {"success": True, "data": {
+        "total": total,
+        "completed": completed_count,
+        "on_time": on_time,
+        "late": late,
+        "on_time_rate": on_time_rate,
+        "throughput": {"last_7_days": throughput_7, "last_28_days": throughput_28},
+        "average_days": average_days,
+        "median_days": median_days,
+    }}
+
+
 @app.post("/api/v1/analytics/cycle-time", dependencies=[Depends(require_service_key)])
 def cycle_time(req: AnalyticsRequest) -> dict:
     days = [(t.completed_at - t.created_at).days for t in req.tasks if t.completed_at and t.created_at and t.status == "done"]

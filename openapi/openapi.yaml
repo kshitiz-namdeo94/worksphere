@@ -1,11 +1,13 @@
 openapi: 3.0.3
 info:
   title: WorkSphere API
-  version: 0.2.0
-  description: Multi-tenant project management API (Step 2). All routes are under /api/v1.
+  version: 0.3.0
+  description: Multi-tenant project management API (Step 3). All routes are under /api/v1.
 servers:
   - url: http://localhost:4000/api/v1
-tags: [Auth, Organizations, Projects, Tasks, Attachments]
+  - url: http://localhost:8000/api/v1
+    description: FastAPI analytics service — only the /analytics/delivery endpoint below is served here.
+tags: [Auth, Organizations, Projects, Tasks, Attachments, Analytics]
 components:
   securitySchemes:
     bearerAuth: { type: http, scheme: bearer, bearerFormat: JWT }
@@ -61,6 +63,61 @@ components:
         contentType: { type: string, example: application/pdf, description: 'Allowlisted only: image/png, image/jpeg, image/webp, application/pdf, text/plain, text/csv, application/vnd.openxmlformats-officedocument.wordprocessingml.document' }
         sizeBytes: { type: integer, example: 12345, description: '1 to 10485760 (10 MB)' }
         uploadedBy: { type: string, format: uuid, nullable: true }
+    ProjectHealth:
+      type: object
+      properties:
+        total_tasks: { type: integer, example: 12 }
+        done_tasks: { type: integer, example: 7 }
+        overdue_tasks: { type: integer, example: 1 }
+        completion_rate: { type: number, example: 0.5833 }
+        overdue_rate: { type: number, example: 0.0833 }
+        health: { type: string, enum: [healthy, at-risk, critical] }
+    Workload:
+      type: object
+      properties:
+        by_assignee:
+          type: object
+          description: Keyed by assignee id, or 'unassigned' for tasks with no assignee
+          additionalProperties:
+            type: object
+            properties:
+              total: { type: integer, example: 5 }
+              done: { type: integer, example: 3 }
+              in_progress: { type: integer, example: 1 }
+              overdue: { type: integer, example: 0 }
+    CycleTime:
+      type: object
+      properties:
+        count: { type: integer, example: 7, description: Completed tasks with both created_at and completed_at }
+        average_days: { type: number, nullable: true, example: 4.5, description: null when no tasks are completed }
+        median_days: { type: number, nullable: true, example: 4, description: null when no tasks are completed }
+    Delivery:
+      type: object
+      properties:
+        total: { type: integer, example: 12 }
+        completed: { type: integer, example: 7 }
+        on_time: { type: integer, example: 6, description: Completed on or before their due date }
+        late: { type: integer, example: 1, description: Completed after their due date }
+        on_time_rate: { type: number, example: 0.8571 }
+        throughput:
+          type: object
+          properties:
+            last_7_days: { type: integer, example: 2 }
+            last_28_days: { type: integer, example: 7 }
+        average_days: { type: number, nullable: true, example: 4.5, description: null when no tasks are completed }
+        median_days: { type: number, nullable: true, example: 4, description: null when no tasks are completed }
+    TaskInput:
+      type: object
+      description: One task as sent to the FastAPI analytics service.
+      required: [id, title, status]
+      properties:
+        id: { type: string }
+        title: { type: string }
+        status: { type: string, enum: [todo, in_progress, in_review, done, blocked] }
+        assignee: { type: string, nullable: true }
+        due_date: { type: string, format: date, nullable: true }
+        created_at: { type: string, format: date, nullable: true }
+        completed_at: { type: string, format: date, nullable: true }
 paths:
   /auth/register:
     post:
@@ -364,3 +421,77 @@ paths:
       responses:
         '200': { description: '{ deleted: true, id }' }
         '403': { description: Member/auditor cannot delete attachments }
+  /organizations/{orgId}/analytics/project-health:
+    get:
+      tags: [Analytics]
+      security: [{ bearerAuth: [] }]
+      summary: Project health for an organisation
+      description: Proxied from the FastAPI analytics service. Returns 503 ANALYTICS_UNAVAILABLE when the analytics service is down.
+      parameters: [{ name: orgId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200': { description: Project health, content: { application/json: { schema: { type: object, properties: { success: { type: boolean }, data: { $ref: '#/components/schemas/ProjectHealth' } } } } } }
+        '401': { description: Invalid or expired access token }
+        '403': { description: Not a member of this organisation }
+        '404': { description: Organisation not found }
+        '429': { description: Rate limited, content: { application/json: { schema: { $ref: '#/components/schemas/RateLimited' } } } }
+        '503': { description: 'Analytics service unavailable (ANALYTICS_UNAVAILABLE)', content: { application/json: { schema: { $ref: '#/components/schemas/ApiError' } } } }
+  /organizations/{orgId}/analytics/workload:
+    get:
+      tags: [Analytics]
+      security: [{ bearerAuth: [] }]
+      summary: Workload by assignee for an organisation
+      description: Proxied from the FastAPI analytics service. Returns 503 ANALYTICS_UNAVAILABLE when the analytics service is down.
+      parameters: [{ name: orgId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200': { description: Workload by assignee, content: { application/json: { schema: { type: object, properties: { success: { type: boolean }, data: { $ref: '#/components/schemas/Workload' } } } } } }
+        '401': { description: Invalid or expired access token }
+        '403': { description: Not a member of this organisation }
+        '404': { description: Organisation not found }
+        '429': { description: Rate limited, content: { application/json: { schema: { $ref: '#/components/schemas/RateLimited' } } } }
+        '503': { description: 'Analytics service unavailable (ANALYTICS_UNAVAILABLE)', content: { application/json: { schema: { $ref: '#/components/schemas/ApiError' } } } }
+  /organizations/{orgId}/analytics/cycle-time:
+    get:
+      tags: [Analytics]
+      security: [{ bearerAuth: [] }]
+      summary: Cycle time for an organisation
+      description: Proxied from the FastAPI analytics service. average_days and median_days are null when no tasks are completed. Returns 503 ANALYTICS_UNAVAILABLE when the analytics service is down.
+      parameters: [{ name: orgId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200': { description: Cycle time, content: { application/json: { schema: { type: object, properties: { success: { type: boolean }, data: { $ref: '#/components/schemas/CycleTime' } } } } } }
+        '401': { description: Invalid or expired access token }
+        '403': { description: Not a member of this organisation }
+        '404': { description: Organisation not found }
+        '429': { description: Rate limited, content: { application/json: { schema: { $ref: '#/components/schemas/RateLimited' } } } }
+        '503': { description: 'Analytics service unavailable (ANALYTICS_UNAVAILABLE)', content: { application/json: { schema: { $ref: '#/components/schemas/ApiError' } } } }
+  /organizations/{orgId}/analytics/delivery:
+    get:
+      tags: [Analytics]
+      security: [{ bearerAuth: [] }]
+      summary: Delivery metrics for an organisation
+      description: Proxied from the FastAPI analytics service. Returns 503 ANALYTICS_UNAVAILABLE when the analytics service is down.
+      parameters: [{ name: orgId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200': { description: Delivery metrics, content: { application/json: { schema: { type: object, properties: { success: { type: boolean }, data: { $ref: '#/components/schemas/Delivery' } } } } } }
+        '401': { description: Invalid or expired access token }
+        '403': { description: Not a member of this organisation }
+        '404': { description: Organisation not found }
+        '429': { description: Rate limited, content: { application/json: { schema: { $ref: '#/components/schemas/RateLimited' } } } }
+        '503': { description: 'Analytics service unavailable (ANALYTICS_UNAVAILABLE)', content: { application/json: { schema: { $ref: '#/components/schemas/ApiError' } } } }
+  /analytics/delivery:
+    post:
+      tags: [Analytics]
+      summary: Delivery metrics (FastAPI analytics service)
+      description: 'Served by the FastAPI analytics service (http://localhost:8000), not the Node API. Service-to-service auth: X-Service-Key header, checked against SERVICE_API_KEY. On-time means completed on or before the task''s due date; throughput counts tasks completed in the last 7 / 28 days before reference_date.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                tasks: { type: array, items: { $ref: '#/components/schemas/TaskInput' } }
+                reference_date: { type: string, format: date, description: Defaults to today; overdue and throughput are measured against this date }
+      responses:
+        '200': { description: Delivery metrics, content: { application/json: { schema: { type: object, properties: { success: { type: boolean }, data: { $ref: '#/components/schemas/Delivery' } } } } } }
+        '401': { description: Invalid service key }
+        '503': { description: SERVICE_API_KEY is not configured }
