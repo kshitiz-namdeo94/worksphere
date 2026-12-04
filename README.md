@@ -1,37 +1,41 @@
 # WorkSphere
 
 Multi-Tenant Project Management & Workflow Automation Platform.
-Step 4 real-time + job queues — Assessment 07. The API works in-memory
+Step 5 third-party integrations — Assessment 08. The API works in-memory
 when no database is configured, with real PostgreSQL migrations and a
 CI job that runs the integration tests against a real postgres:16.
 
-> **Status:** Step 4. Working: Next.js 14.2.35 frontend (including an
+> **Status:** Step 5. Working: Next.js 14.2.35 frontend (including an
 > Analytics section on the project page showing project health, workload
 > by assignee, cycle time, and delivery, plus live task updates over
-> Socket.IO with a Live/Offline indicator), Express API (auth
-> with refresh-token reuse detection, orgs, invitations, projects with
-> update/delete + search/sort, milestones, tasks with optimistic locking,
-> search/filter/sort, subtasks, delete, comments, attachment metadata,
-> activity with filters, rate limiting, plus org-scoped analytics
-> endpoints `GET /organizations/:orgId/analytics/project-health`,
-> `/workload`, `/cycle-time`, `/delivery` proxied from the FastAPI
-> analytics service — 503 `ANALYTICS_UNAVAILABLE` when that service is
-> down), Socket.IO realtime (JWT handshake auth, membership-checked
-> `project:<id>` / `org:<id>` rooms, `task:created` / `task:updated` /
-> `task:deleted` / `comment:added` / `project:updated` broadcasts),
-> BullMQ job queues (`notifications`, `reminders`) with an in-memory
-> fallback when `REDIS_URL` is unset, idempotent notification jobs,
-> retries with exponential backoff and a dead-letter queue, a standalone
-> worker (`npm run worker`), and jobs admin endpoints
-> `GET /organizations/:orgId/jobs` and
-> `POST /organizations/:orgId/jobs/:jobId/retry`, PostgreSQL schema + seed +
-> migration 002 (refresh-token families, search indexes), FastAPI analytics
-> + streaming Python processor (with a `delivery` endpoint and a
-> benchmark), Docker Compose, CI (including a
-> postgres-integration job). Not yet built: email delivery for
-> notifications (Assessment 08 — jobs only store in-app notification
-> records), third-party storage/payment integrations, production
-> deployment. Those are later assessments — they are omitted, not mocked.
+> Socket.IO with a Live/Offline indicator, attachment file upload/download
+> on the project page, and Webhooks + Billing sections on the dashboard),
+> Express API (auth with refresh-token reuse detection, orgs, invitations,
+> projects with update/delete + search/sort, milestones, tasks with
+> optimistic locking, search/filter/sort, subtasks, delete, comments,
+> attachment metadata **with real file upload/download** (10 MB, allowlisted
+> types; S3 when configured, local storage otherwise), activity with
+> filters, rate limiting, plus org-scoped analytics endpoints
+> `GET /organizations/:orgId/analytics/project-health`, `/workload`,
+> `/cycle-time`, `/delivery` proxied from the FastAPI analytics service —
+> 503 `ANALYTICS_UNAVAILABLE` when that service is down), Socket.IO
+> realtime (JWT handshake auth, membership-checked `project:<id>` /
+> `org:<id>` rooms, `task:created` / `task:updated` / `task:deleted` /
+> `comment:added` / `project:updated` broadcasts), BullMQ job queues
+> (`notifications`, `reminders`) with an in-memory fallback when `REDIS_URL`
+> is unset, idempotent notification jobs, retries with exponential backoff
+> and a dead-letter queue, a standalone worker (`npm run worker`), and jobs
+> admin endpoints `GET /organizations/:orgId/jobs` and
+> `POST /organizations/:orgId/jobs/:jobId/retry`, **plus Assessment 08
+> integrations — see "Integrations (Assessment 08)" below**: email (SMTP
+> or honestly-labelled log/outbox mode), object storage (S3 or local),
+> outbound + inbound webhooks (HMAC-signed, deduped), and Stripe sandbox
+> billing (test mode only; 503 when unconfigured), PostgreSQL schema + seed +
+> migration 003 (webhooks, inbound/stripe event dedup, email outbox,
+> billing columns), FastAPI analytics + streaming Python processor (with a
+> `delivery` endpoint and a benchmark), Docker Compose, CI (including a
+> postgres-integration job). Not yet built: production deployment. That is
+> a later assessment — it is omitted, not mocked.
 
 ## Architecture summary
 
@@ -140,10 +144,37 @@ processed even without it. Queue status and manual retries:
 `GET /organizations/:orgId/jobs` (org_owner / project_manager) and
 `POST /organizations/:orgId/jobs/:jobId/retry` (org_owner only).
 
+## Integrations (Assessment 08)
+
+Every integration has two modes, and the code says which one is active.
+A partial or mocked integration is never presented as a completed
+production integration — nothing fakes an email delivery, an S3 upload,
+or a payment.
+
+| Integration | Real provider path (env set) | Local / dev path (env unset) |
+|---|---|---|
+| **Email** (`backend/src/integrations/email.ts`) | SMTP via nodemailer when `SMTP_HOST` + `SMTP_USER` + `SMTP_PASS` are set (`SMTP_PORT`, `SMTP_FROM`) | Log/outbox mode: the send is recorded in the `email_outbox` table with `mode: 'log'` and `delivered: false` — clearly labelled, never claimed as delivered |
+| **Storage** (`backend/src/integrations/storage.ts`) | S3 via the AWS SDK when `S3_BUCKET` + `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` are set (`S3_REGION`) | Local storage under `STORAGE_DIR` (default `./storage`, gitignored) |
+| **Outbound webhooks** (`backend/src/routes/webhooks.ts`) | Always real: task/comment events are POSTed to each subscription URL with `X-WorkSphere-Signature` (HMAC-SHA256 of the raw body) and `X-WorkSphere-Event-Id`. Secret is returned once on creation, never listed. `POST/GET/DELETE /organizations/:orgId/webhooks` (org_owner only); events are a subset of `task.created`, `task.updated`, `task.deleted`, `comment.added` | — (no provider to configure; a subscription with an unreachable URL simply fails delivery and is logged) |
+| **Inbound webhooks** (`POST /api/v1/webhooks/incoming`) | HMAC-verified with `WEBHOOK_INBOUND_SECRET` (header `X-WorkSphere-Signature`); 401 on a bad/missing signature; a replayed event id returns 200 `{ deduped: true }` | 503 `WEBHOOK_NOT_CONFIGURED` when the secret is unset |
+| **Billing — Stripe** (`backend/src/integrations/billing.ts`, `backend/src/routes/billing.ts`) | **Test mode only** (never real money): `STRIPE_SECRET_KEY` + test price id `STRIPE_PRO_PRICE_ID` (from a Stripe test-mode product — no live price id is hardcoded). `POST /organizations/:orgId/billing/checkout` (org_owner only) creates a real Checkout session; `POST /api/v1/webhooks/stripe` verifies the Stripe signature against the raw body and applies `checkout.session.completed` (plan `pro`, status `active`), `customer.subscription.updated/deleted`, deduped by Stripe event id | 503 `BILLING_NOT_CONFIGURED` on checkout and on the Stripe webhook when the keys are unset; `GET /organizations/:orgId/billing/subscription` still answers `{ plan: 'free', status: 'none' }`. No fake checkout URL is ever produced |
+
+**No calendar integration is built.** That was considered and explicitly
+left out: the outbound webhook path is the calendar-adjacent integration
+(subscribe to `task.created` / `task.updated` and create calendar events
+in the receiving system).
+
+Attachments: create the metadata first (`POST /tasks/:id/attachments`),
+then upload bytes (`POST /tasks/:id/attachments/:attachmentId/upload`,
+multipart field `file`, 10 MB, png/jpeg/webp/pdf/txt/csv/docx) and
+download them (`GET .../download`; 404 `ATTACHMENT_BYTES_NOT_FOUND`
+when no bytes are stored yet). Full detail, setup steps and test
+results: `docs/evidence/step-05-integrations.md`.
+
 ## Tests
 
 ```bash
-cd backend && npm test            # Jest + Supertest (39 passed, 4 skipped locally)
+cd backend && npm test            # Jest + Supertest (see docs/evidence/step-05-integrations.md for the Step 5 counts)
 cd analytics && python3 -m pytest -q
 cd analytics && python -m app.processing <input.csv> <output.json>   # streaming CSV -> JSON report
 cd analytics && python -m app.benchmark    # benchmark the streaming processor
@@ -153,7 +184,9 @@ cd frontend && npx tsc --noEmit   # typecheck (Next build: npm run build)
 Analytics test counts and benchmark numbers: see
 `docs/evidence/step-03-analytics.md`. Real-time and job-queue details
 (rooms/events, queue design, idempotency, worker behaviour): see
-`docs/evidence/step-04-realtime-jobs.md`.
+`docs/evidence/step-04-realtime-jobs.md`. Integrations (email, storage,
+webhooks, Stripe billing), their two modes, and setup steps: see
+`docs/evidence/step-05-integrations.md`.
 
 The 4 skipped backend tests are the Postgres integration suite
 (`backend/tests/postgres.test.ts`): they run only when `DATABASE_URL` is
@@ -178,8 +211,9 @@ network, and verify a backup restore before going live.
 
 ## API docs
 
-- OpenAPI spec (Step 4, v0.4.0): `openapi/openapi.yaml`
+- OpenAPI spec (Step 5, v0.5.0): `openapi/openapi.yaml`
 - Evidence reports: `docs/evidence/step-01-foundation.md`,
   `docs/evidence/step-02-full-api.md`, `docs/evidence/step-03-analytics.md`,
-  `docs/evidence/step-04-realtime-jobs.md`
+  `docs/evidence/step-04-realtime-jobs.md`,
+  `docs/evidence/step-05-integrations.md`
 - FastAPI docs (when running): http://localhost:8000/docs

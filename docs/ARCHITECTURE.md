@@ -102,6 +102,43 @@ status and manual retries: `GET /organizations/:orgId/jobs` and
 Full detail, including restart behaviour and limits, is in
 `docs/evidence/step-04-realtime-jobs.md`.
 
+## Integrations (Step 5, Assessment 08)
+
+Every integration has two modes — a real provider path when credentials
+are set, and an honestly-labelled local/dev path when they are not.
+Nothing fakes delivery or payment. Secrets live only in environment
+variables (see `.env.example` for placeholder names); no secret is ever
+committed, logged, or returned to a client except a webhook secret
+returned once at creation.
+
+| Integration | Module | Real path | Dev path |
+|---|---|---|---|
+| Email | `backend/src/integrations/email.ts` | SMTP (nodemailer) when `SMTP_HOST`/`SMTP_USER`/`SMTP_PASS` are set | Log/outbox mode: recorded in `email_outbox` with `mode: 'log'`, `delivered: false` |
+| Storage | `backend/src/integrations/storage.ts` | S3 when `S3_BUCKET` + AWS keys are set | Local files under `STORAGE_DIR` (default `./storage`, gitignored) |
+| Outbound webhooks | `backend/src/routes/webhooks.ts` | HMAC-SHA256 signed POSTs (`X-WorkSphere-Signature`, `X-WorkSphere-Event-Id`) to subscriber URLs | — (no provider; undeliverable URLs fail and are logged) |
+| Inbound webhooks | `backend/src/routes/webhooks.ts` | HMAC verified against `WEBHOOK_INBOUND_SECRET`; replayed ids deduped | 503 `WEBHOOK_NOT_CONFIGURED` without the secret |
+| Billing (Stripe) | `backend/src/integrations/billing.ts`, `backend/src/routes/billing.ts` | **Test mode only**: Checkout sessions + signature-verified webhooks; price id from `STRIPE_PRO_PRICE_ID` | 503 `BILLING_NOT_CONFIGURED`; subscription endpoint still answers `free`/`none` |
+
+**Raw bodies.** HMAC verification needs the exact bytes, so
+`POST /api/v1/webhooks/incoming` and `POST /api/v1/webhooks/stripe`
+are parsed with `express.raw()` BEFORE the global `express.json()` in
+`app.ts` (body-parser marks the request parsed, so `express.json()`
+skips it and `req.body` stays a Buffer). Mounting order matters — the
+raw mounts must not move below `express.json()`. The Stripe handler
+(`stripeWebhookHandler` in `routes/billing.ts`) is mounted as a plain
+`app.post`, not through the JWT billing router.
+
+**Idempotency.** Stripe events are recorded in `stripe_events`
+(migration 003) before being applied; a replayed event id returns
+`{ deduped: true }`. Inbound webhook events are deduped the same way
+(`inbound_events`). A checkout never upgrades an org by itself — the
+plan only becomes `pro` when a verified `checkout.session.completed`
+webhook is applied.
+
+**No calendar integration.** Deliberately not built; the outbound
+webhook path is the calendar-adjacent integration (subscribe to task
+events and create calendar entries in the receiving system).
+
 ## Request IDs, logging, health
 
 Every request gets `X-Request-Id` (client-supplied or generated). Logs are

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
 import { ApiError } from '../errors';
-import type { Activity, ActivityFilter, Attachment, Comment, Invitation, Membership, Milestone, NewNotification, Notification, Org, Project, ProjectFilter, RefreshToken, Role, Store, Task, TaskFilter, User } from './types';
+import type { Activity, ActivityFilter, Attachment, Comment, EmailOutboxEntry, InboundEvent, Invitation, Membership, Milestone, NewEmailOutboxEntry, NewNotification, NewWebhook, Notification, Org, OrgBilling, OrgBillingPatch, Project, ProjectFilter, RefreshToken, Role, Store, Task, TaskFilter, User, Webhook } from './types';
 
 /** Postgres implementation of Store. All queries are parameterised; multi-row writes use transactions. */
 export class PostgresStore implements Store {
@@ -178,9 +178,39 @@ export class PostgresStore implements Store {
     const { rows } = await this.pool.query('SELECT * FROM attachments WHERE id=$1', [id]);
     return rows[0] ? this.toAttachment(rows[0]) : null;
   }
+  async updateAttachment(id: string, patch: Partial<Pick<Attachment, 'storageKey' | 'sizeBytes' | 'contentType'>>): Promise<Attachment> {
+    const { rows } = await this.pool.query(
+      'UPDATE attachments SET storage_key=COALESCE($2,storage_key), content_type=COALESCE($3,content_type), size_bytes=COALESCE($4,size_bytes) WHERE id=$1 RETURNING *',
+      [id, patch.storageKey ?? null, patch.contentType ?? null, patch.sizeBytes ?? null],
+    );
+    if (!rows[0]) throw new ApiError(404, 'NOT_FOUND', 'Attachment not found');
+    return this.toAttachment(rows[0]);
+  }
   async deleteAttachment(id: string): Promise<void> {
     const { rowCount } = await this.pool.query('DELETE FROM attachments WHERE id=$1', [id]);
     if (!rowCount) throw new ApiError(404, 'NOT_FOUND', 'Attachment not found');
+  }
+  private toEmailOutbox(r: Record<string, unknown>): EmailOutboxEntry {
+    return {
+      id: r.id as string, idempotencyKey: r.idempotency_key as string, to: r.to_email as string,
+      subject: r.subject as string, text: r.body_text as string, mode: r.mode as 'smtp' | 'log',
+      messageId: r.message_id as string | null,
+      createdAt: (r.created_at as Date).toISOString(),
+    };
+  }
+  async storeEmailOutbox(entry: NewEmailOutboxEntry): Promise<EmailOutboxEntry> {
+    // UNIQUE(idempotency_key) + ON CONFLICT DO NOTHING: a retried job never stores twice.
+    const { rows } = await this.pool.query(
+      'INSERT INTO email_outbox(idempotency_key,to_email,subject,body_text,mode,message_id) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT (idempotency_key) DO NOTHING RETURNING *',
+      [entry.idempotencyKey, entry.to, entry.subject, entry.text, entry.mode, entry.messageId ?? null],
+    );
+    if (rows[0]) return this.toEmailOutbox(rows[0]);
+    const existing = await this.pool.query('SELECT * FROM email_outbox WHERE idempotency_key=$1', [entry.idempotencyKey]);
+    return this.toEmailOutbox(existing.rows[0]);
+  }
+  async listEmailOutbox(limit = 50): Promise<EmailOutboxEntry[]> {
+    const { rows } = await this.pool.query('SELECT * FROM email_outbox ORDER BY created_at DESC LIMIT $1', [limit]);
+    return rows.map((r) => this.toEmailOutbox(r));
   }
   async createActivity(a: Omit<Activity, 'id' | 'createdAt'>): Promise<Activity> {
     const { rows } = await this.pool.query('INSERT INTO activity_events(organization_id,actor_id,entity_type,entity_id,action,changes) VALUES($1,$2,$3,$4,$5,$6) RETURNING *', [a.organizationId, a.actorId ?? null, a.entityType, a.entityId, a.action, JSON.stringify(a.changes ?? null)]);
@@ -252,6 +282,93 @@ export class PostgresStore implements Store {
   }
   async revokeRefreshTokenFamily(familyId: string): Promise<void> {
     await this.pool.query('UPDATE refresh_tokens SET revoked_at=now() WHERE family_id=$1', [familyId]);
+  }
+  private toWebhook(r: Record<string, unknown>): Webhook {
+    const events = r.events;
+    return {
+      id: r.id as string, organizationId: r.organization_id as string, url: r.url as string,
+      events: Array.isArray(events) ? (events as string[]) : typeof events === 'string' ? (JSON.parse(events) as string[]) : [],
+      secret: r.secret as string, createdAt: (r.created_at as Date).toISOString(),
+    };
+  }
+  async createWebhook(w: NewWebhook): Promise<Webhook> {
+    const { rows } = await this.pool.query(
+      'INSERT INTO webhooks(organization_id,url,events,secret) VALUES($1,$2,$3,$4) RETURNING *',
+      [w.organizationId, w.url, JSON.stringify(w.events), w.secret],
+    );
+    return this.toWebhook(rows[0]);
+  }
+  async listWebhooks(organizationId: string): Promise<Webhook[]> {
+    const { rows } = await this.pool.query('SELECT * FROM webhooks WHERE organization_id=$1 ORDER BY created_at', [organizationId]);
+    return rows.map((r) => this.toWebhook(r));
+  }
+  async findWebhookById(id: string): Promise<Webhook | null> {
+    const { rows } = await this.pool.query('SELECT * FROM webhooks WHERE id=$1', [id]);
+    return rows[0] ? this.toWebhook(rows[0]) : null;
+  }
+  async deleteWebhook(id: string): Promise<void> {
+    const { rowCount } = await this.pool.query('DELETE FROM webhooks WHERE id=$1', [id]);
+    if (!rowCount) throw new ApiError(404, 'NOT_FOUND', 'Webhook not found');
+  }
+  async storeInboundEvent(e: { eventId: string; type: string; payload: unknown }): Promise<InboundEvent> {
+    const { rows } = await this.pool.query(
+      'INSERT INTO inbound_events(event_id,type,payload) VALUES($1,$2,$3) ON CONFLICT (event_id) DO NOTHING RETURNING *',
+      [e.eventId, e.type, JSON.stringify(e.payload)],
+    );
+    if (rows[0]) {
+      return { eventId: rows[0].event_id as string, type: rows[0].type as string, payload: rows[0].payload, receivedAt: (rows[0].received_at as Date).toISOString() };
+    }
+    const existing = await this.pool.query('SELECT * FROM inbound_events WHERE event_id=$1', [e.eventId]);
+    const r = existing.rows[0];
+    return { eventId: r.event_id as string, type: r.type as string, payload: r.payload, receivedAt: (r.received_at as Date).toISOString() };
+  }
+  async hasInboundEvent(eventId: string): Promise<boolean> {
+    const { rows } = await this.pool.query('SELECT 1 FROM inbound_events WHERE event_id=$1', [eventId]);
+    return rows.length > 0;
+  }
+  async getOrgBilling(organizationId: string): Promise<OrgBilling | null> {
+    const { rows } = await this.pool.query(
+      'SELECT plan, subscription_status, stripe_customer_id, stripe_subscription_id FROM organizations WHERE id=$1',
+      [organizationId],
+    );
+    if (!rows[0]) return null;
+    const r = rows[0];
+    return {
+      plan: (r.plan as string) ?? 'free',
+      status: (r.subscription_status as string) ?? 'none',
+      stripeCustomerId: (r.stripe_customer_id as string) ?? undefined,
+      stripeSubscriptionId: (r.stripe_subscription_id as string) ?? undefined,
+    };
+  }
+  async updateOrgBilling(organizationId: string, patch: OrgBillingPatch): Promise<OrgBilling> {
+    const { rows } = await this.pool.query(
+      `UPDATE organizations SET
+         plan = COALESCE($2, plan),
+         subscription_status = COALESCE($3, subscription_status),
+         stripe_customer_id = COALESCE($4, stripe_customer_id),
+         stripe_subscription_id = COALESCE($5, stripe_subscription_id)
+       WHERE id=$1
+       RETURNING plan, subscription_status, stripe_customer_id, stripe_subscription_id`,
+      [organizationId, patch.plan ?? null, patch.status ?? null, patch.stripeCustomerId ?? null, patch.stripeSubscriptionId ?? null],
+    );
+    if (!rows[0]) throw new ApiError(404, 'NOT_FOUND', 'Organisation not found');
+    const r = rows[0];
+    return {
+      plan: (r.plan as string) ?? 'free',
+      status: (r.subscription_status as string) ?? 'none',
+      stripeCustomerId: (r.stripe_customer_id as string) ?? undefined,
+      stripeSubscriptionId: (r.stripe_subscription_id as string) ?? undefined,
+    };
+  }
+  async storeStripeEvent(event: { eventId: string; type: string }): Promise<void> {
+    await this.pool.query(
+      'INSERT INTO stripe_events(event_id, type) VALUES($1, $2) ON CONFLICT (event_id) DO NOTHING',
+      [event.eventId, event.type],
+    );
+  }
+  async hasStripeEvent(eventId: string): Promise<boolean> {
+    const { rows } = await this.pool.query('SELECT 1 FROM stripe_events WHERE event_id=$1', [eventId]);
+    return rows.length > 0;
   }
   async close(): Promise<void> { await this.pool.end(); }
 }

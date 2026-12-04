@@ -11,6 +11,9 @@ import { analyticsRoutes } from './routes/analytics';
 import { jobRoutes } from './routes/jobs';
 import { orgRoutes } from './routes/organizations';
 import { projectRoutes } from './routes/projects';
+import { inboundWebhookRoutes, webhookRoutes } from './routes/webhooks';
+import { billingRoutes, stripeWebhookHandler } from './routes/billing';
+import type { BillingClient } from './integrations/billing';
 import { createAnalyticsClient, type AnalyticsClient } from './services/analytics';
 import { setRealtime, type RealtimeEmitter } from './realtime';
 import { createJobQueue, type JobQueue } from './jobs/queues';
@@ -25,6 +28,8 @@ export interface AppOptions {
   realtime?: RealtimeEmitter;
   /** Override the job queue (tests pass one with controlled handlers). Defaults to createJobQueue(store): BullMQ when REDIS_URL is set, in-memory otherwise. */
   jobQueue?: JobQueue;
+  /** Override how the billing client is built (tests pass a fake; defaults to createBillingClient(), which returns null when STRIPE_SECRET_KEY is unset). */
+  billingClientFactory?: () => BillingClient | null;
 }
 
 export function createApp(store: Store, options: AppOptions = {}): Express {
@@ -32,9 +37,25 @@ export function createApp(store: Store, options: AppOptions = {}): Express {
   if (options.realtime) setRealtime(options.realtime);
   app.use(helmet());
   app.use(cors());
+  // Webhook raw bodies (Assessment 08, Part B): HMAC verification needs the
+  // EXACT raw bytes, so these two paths are parsed with express.raw() BEFORE
+  // the global express.json(). body-parser marks the request as parsed
+  // (req._body), so the later json middleware skips it and req.body stays a
+  // Buffer in the handlers. Mounting order matters — do not move this below
+  // express.json().
+  app.use('/api/v1/webhooks/incoming', express.raw({ type: '*/*', limit: '1mb' }));
+  app.use('/api/v1/webhooks/stripe', express.raw({ type: '*/*', limit: '1mb' }));
+  // Inbound webhooks (Part B) — no JWT, HMAC only; mounted here, right after
+  // the raw parser, so express.json() never touches the body.
+  app.use('/api/v1/webhooks', inboundWebhookRoutes(store));
   app.use(express.json({ limit: '1mb' }));
   app.use(requestId);
   app.use(accessLog);
+  // Stripe webhook (Assessment 08, Part C) — no JWT, signature-verified.
+  // The raw parser above already ran, so express.json() skipped this body
+  // and req.body is still a Buffer here. Mounted as a plain handler, not
+  // through billingRoutes (that router is the JWT org billing router).
+  app.post('/api/v1/webhooks/stripe', stripeWebhookHandler(store));
 
   app.get('/health', (_req, res) => res.json({ success: true, data: { status: 'ok' } }));
   app.get('/ready', (_req, res) => res.json({ success: true, data: { status: 'ready', db: store.kind, uptimeSec: Math.round(process.uptime()) } }));
@@ -57,6 +78,8 @@ export function createApp(store: Store, options: AppOptions = {}): Express {
   // and the jobs admin routes read/retry from the same instance.
   const jobQueue = options.jobQueue ?? createJobQueue(store);
   app.use('/api/v1/organizations', apiLimit, jobRoutes(store, jobQueue));
+  app.use('/api/v1/organizations', apiLimit, webhookRoutes(store, jobQueue));
+  app.use('/api/v1/organizations', apiLimit, billingRoutes(store, { billingClientFactory: options.billingClientFactory }));
   app.use('/api/v1', apiLimit, projectRoutes(store, jobQueue));
 
   app.use((_req, res) => res.status(404).json({ success: false, error: { code: 'NOT_FOUND', message: 'Route not found' } }));

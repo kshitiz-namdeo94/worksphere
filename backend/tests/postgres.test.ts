@@ -7,7 +7,7 @@
  * suite is skipped and the in-memory tests in api.test.ts / step2.test.ts
  * are the ones that run.
  *
- * The suite applies migrations 001 + 002 and seed.sql itself, so it proves
+ * The suite applies migrations 001 + 002 + 003 and seed.sql itself, so it proves
  * the migration files, the seed, and the PostgresStore all work together
  * against a real database — not just against the in-memory store.
  */
@@ -40,6 +40,7 @@ describe('postgres integration', () => {
       pool = new Pool({ connectionString: DATABASE_URL, max: 5 });
       await pool.query(sql('001_init.sql'));
       await pool.query(sql('002_step2.sql'));
+      await pool.query(sql('003_step5.sql'));
       await pool.query(readFileSync(join(__dirname, '..', '..', 'db', 'seed.sql'), 'utf8'));
       store = new PostgresStore(pool);
     }, 60_000);
@@ -116,6 +117,42 @@ describe('postgres integration', () => {
       await expect(refresh(store, tokens.refreshToken)).rejects.toMatchObject({ status: 401 });
       // The rotated token is dead too — its family was revoked on reuse.
       await expect(refresh(store, rotated.refreshToken)).rejects.toMatchObject({ status: 401 });
+    });
+
+    it('Step 5 store methods: email outbox dedup, webhooks, inbound dedup, billing', async () => {
+      const suffix = randomUUID().slice(0, 8);
+      const user = await store.createUser(`pg-s5-${suffix}@example.test`, 'hash', 'PG Step5');
+      const org = await store.createOrg(`PG S5 Org ${suffix}`, `pg-s5-${suffix}`, user.id);
+
+      // Email outbox: same idempotency key stores once.
+      const outboxEntry = { idempotencyKey: `key-${suffix}`, to: user.email, subject: 'Hi', text: 'Hello', mode: 'log' as const };
+      const first = await store.storeEmailOutbox(outboxEntry);
+      const second = await store.storeEmailOutbox(outboxEntry);
+      expect(second.id).toBe(first.id);
+      expect(await store.listEmailOutbox(10)).toContainEqual(expect.objectContaining({ idempotencyKey: `key-${suffix}` }));
+
+      // Webhooks: create, list, find, delete.
+      const hook = await store.createWebhook({ organizationId: org.id, url: 'https://example.test/hook', events: ['task.created'], secret: 'secret' });
+      expect((await store.listWebhooks(org.id)).map((w) => w.id)).toContain(hook.id);
+      expect((await store.findWebhookById(hook.id))?.url).toBe('https://example.test/hook');
+      await store.deleteWebhook(hook.id);
+      expect(await store.findWebhookById(hook.id)).toBeNull();
+
+      // Inbound events: storing the same event id twice is a no-op.
+      const eventId = `evt-${suffix}`;
+      await store.storeInboundEvent({ eventId, type: 'task.created', payload: { hello: 'world' } });
+      await store.storeInboundEvent({ eventId, type: 'task.created', payload: { hello: 'world' } });
+      expect(await store.hasInboundEvent(eventId)).toBe(true);
+      expect(await store.hasInboundEvent(`nope-${suffix}`)).toBe(false);
+
+      // Billing: nothing stored yet, then an upgrade, then Stripe-event dedup.
+      expect(await store.getOrgBilling(org.id)).toBeNull();
+      const billing = await store.updateOrgBilling(org.id, { plan: 'pro', status: 'active', stripeCustomerId: 'cus_test', stripeSubscriptionId: 'sub_test' });
+      expect(billing.plan).toBe('pro');
+      expect(billing.status).toBe('active');
+      expect((await store.getOrgBilling(org.id))?.stripeCustomerId).toBe('cus_test');
+      await store.storeStripeEvent({ eventId: `stripe-${suffix}`, type: 'checkout.session.completed' });
+      expect(await store.hasStripeEvent(`stripe-${suffix}`)).toBe(true);
     });
 
     it('HTTP smoke test: register, create org/project, search tasks', async () => {

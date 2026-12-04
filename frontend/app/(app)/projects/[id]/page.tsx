@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useParams } from 'next/navigation';
 import { io, type Socket } from 'socket.io-client';
-import { ApiError, API_ORIGIN, apiFetch, type Attachment, type CycleTime, type Delivery, type Project, type ProjectHealth, type Task, type Workload } from '../../../../lib/api';
+import { ApiError, API_ORIGIN, apiFetch, downloadAttachment, uploadAttachment, type Attachment, type CycleTime, type Delivery, type Project, type ProjectHealth, type Task, type Workload } from '../../../../lib/api';
 import TaskCard from '../../../../components/TaskCard';
 
 /** Payload broadcast by the API over Socket.IO (see openapi.yaml realtime section). */
@@ -40,6 +40,11 @@ export default function ProjectDetailPage() {
   const [fileName, setFileName] = useState('');
   const [contentType, setContentType] = useState<string>(ATTACHMENT_TYPES[3]);
   const [sizeBytes, setSizeBytes] = useState('');
+  // Attachment file bytes (Step 5): upload/download per attachment, with
+  // the API's size/type errors shown inline.
+  const [attachmentMessage, setAttachmentMessage] = useState('');
+  const [uploadingId, setUploadingId] = useState('');
+  const [downloadingId, setDownloadingId] = useState('');
   // Analytics (Step 3): org-scoped, fetched once the project (and its org id) is known.
   const [analytics, setAnalytics] = useState<{ health: ProjectHealth; workload: Workload; cycleTime: CycleTime; delivery: Delivery } | null>(null);
   const [analyticsLoading, setAnalyticsLoading] = useState(false);
@@ -124,6 +129,41 @@ export default function ProjectDetailPage() {
     if (!selectedId) return;
     await apiFetch(`/tasks/${selectedId}/attachments/${attachmentId}`, { method: 'DELETE' });
     setAttachments((prev) => prev.filter((a) => a.id !== attachmentId));
+  }
+  async function uploadFile(attachmentId: string, file: File | undefined) {
+    if (!selectedId || !file) return;
+    setAttachmentMessage('');
+    setUploadingId(attachmentId);
+    try {
+      const updated = await uploadAttachment(selectedId, attachmentId, file);
+      setAttachments((prev) => prev.map((a) => (a.id === attachmentId ? updated : a)));
+      setAttachmentMessage(`Uploaded ${file.name}.`);
+    } catch (err) {
+      setAttachmentMessage(err instanceof Error ? err.message : 'Upload failed.');
+    } finally {
+      setUploadingId('');
+    }
+  }
+  async function downloadFile(a: Attachment) {
+    if (!selectedId) return;
+    setAttachmentMessage('');
+    setDownloadingId(a.id);
+    try {
+      const blob = await downloadAttachment(selectedId, a.id);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = a.fileName;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      // 404 here means the attachment is metadata-only so far — no bytes stored yet.
+      setAttachmentMessage(err instanceof ApiError && err.status === 404
+        ? `No file stored for ${a.fileName} yet — upload a file first.`
+        : err instanceof Error ? err.message : 'Download failed.');
+    } finally {
+      setDownloadingId('');
+    }
   }
 
   // Refs so the socket handlers below always call the latest loaders
@@ -313,12 +353,26 @@ export default function ProjectDetailPage() {
               <ul className="list-disc pl-5 text-sm">{selected.subtasks.map((s) => <li key={s.id}>{s.title} — {s.status}</li>)}</ul>
             </div>
           ) : <p className="mt-2 text-sm text-slate-500">No subtasks.</p>}
-          <h3 className="mt-4 font-medium">Attachments (metadata only — files themselves are stored in a later step)</h3>
+          <h3 className="mt-4 font-medium">Attachments</h3>
+          <p className="mt-1 text-sm text-slate-500">Add an attachment below, then upload its file. PNG, JPEG, WebP, PDF, TXT, CSV or DOCX, up to 10 MB.</p>
+          {attachmentMessage ? <p role="status" className="mt-2 text-sm text-slate-600">{attachmentMessage}</p> : null}
           {attachments.length === 0 ? <p className="mt-1 text-sm text-slate-500">No attachments yet.</p> : (
             <ul className="mt-1 space-y-1 text-sm">
               {attachments.map((a) => (
-                <li key={a.id} className="flex items-center gap-2">
+                <li key={a.id} className="flex flex-wrap items-center gap-2">
                   <span>{a.fileName} ({a.contentType ?? 'unknown type'}{a.sizeBytes ? `, ${a.sizeBytes} bytes` : ''})</span>
+                  <label className="cursor-pointer text-blue-700 underline">
+                    {uploadingId === a.id ? 'Uploading…' : 'Upload file'}
+                    <input
+                      type="file"
+                      className="hidden"
+                      disabled={uploadingId === a.id}
+                      onChange={(e) => { void uploadFile(a.id, e.target.files?.[0]); e.target.value = ''; }}
+                    />
+                  </label>
+                  <button onClick={() => downloadFile(a)} disabled={downloadingId === a.id} className="text-blue-700 underline disabled:text-slate-400">
+                    {downloadingId === a.id ? 'Downloading…' : 'Download'}
+                  </button>
                   <button onClick={() => deleteAttachment(a.id)} className="text-red-700 underline">Delete</button>
                 </li>
               ))}

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { ApiError } from '../errors';
-import type { Activity, ActivityFilter, Attachment, Comment, Invitation, Membership, Milestone, NewNotification, Notification, Org, Project, ProjectFilter, RefreshToken, Role, Store, Task, TaskFilter, User } from './types';
+import type { Activity, ActivityFilter, Attachment, Comment, EmailOutboxEntry, InboundEvent, Invitation, Membership, Milestone, NewEmailOutboxEntry, NewNotification, NewWebhook, Notification, Org, OrgBilling, OrgBillingPatch, Project, ProjectFilter, RefreshToken, Role, Store, Task, TaskFilter, User, Webhook } from './types';
 import { sortProjects, sortTasks } from './types';
 
 /**
@@ -21,7 +21,12 @@ export class MemoryStore implements Store {
   private attachments = new Map<string, Attachment>();
   private activities: Activity[] = [];
   private notifications: Notification[] = [];
+  private emailOutbox: EmailOutboxEntry[] = [];
   private refreshTokens = new Map<string, RefreshToken>();
+  private webhooks = new Map<string, Webhook>();
+  private inboundEvents = new Map<string, InboundEvent>();
+  private orgBilling = new Map<string, OrgBilling>();
+  private stripeEvents = new Set<string>();
   private now(): string { return new Date().toISOString(); }
 
   async createUser(email: string, passwordHash: string, fullName: string): Promise<User> {
@@ -169,9 +174,33 @@ export class MemoryStore implements Store {
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
   async findAttachmentById(id: string): Promise<Attachment | null> { return this.attachments.get(id) ?? null; }
+  async updateAttachment(id: string, patch: Partial<Pick<Attachment, 'storageKey' | 'sizeBytes' | 'contentType'>>): Promise<Attachment> {
+    const current = this.attachments.get(id);
+    if (!current) throw new ApiError(404, 'NOT_FOUND', 'Attachment not found');
+    const updated: Attachment = { ...current, ...patch };
+    this.attachments.set(id, updated);
+    return updated;
+  }
   async deleteAttachment(id: string): Promise<void> {
     if (!this.attachments.has(id)) throw new ApiError(404, 'NOT_FOUND', 'Attachment not found');
     this.attachments.delete(id);
+  }
+  async storeEmailOutbox(entry: NewEmailOutboxEntry): Promise<EmailOutboxEntry> {
+    // Deduped by idempotencyKey: a retried job never records (or sends) twice.
+    const existing = this.emailOutbox.find((e) => e.idempotencyKey === entry.idempotencyKey);
+    if (existing) return existing;
+    const row: EmailOutboxEntry = {
+      id: randomUUID(), idempotencyKey: entry.idempotencyKey, to: entry.to,
+      subject: entry.subject, text: entry.text, mode: entry.mode,
+      messageId: entry.messageId ?? null, createdAt: this.now(),
+    };
+    this.emailOutbox.push(row);
+    return row;
+  }
+  async listEmailOutbox(limit = 50): Promise<EmailOutboxEntry[]> {
+    return [...this.emailOutbox]
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, limit);
   }
   async createActivity(a: Omit<Activity, 'id' | 'createdAt'>): Promise<Activity> {
     const row: Activity = { ...a, id: randomUUID(), createdAt: this.now() };
@@ -214,6 +243,44 @@ export class MemoryStore implements Store {
     for (const [hash, t] of this.refreshTokens) {
       if (t.familyId === familyId) this.refreshTokens.set(hash, { ...t, revoked: true });
     }
+  }
+  async createWebhook(w: NewWebhook): Promise<Webhook> {
+    const row: Webhook = { id: randomUUID(), organizationId: w.organizationId, url: w.url, events: [...w.events], secret: w.secret, createdAt: this.now() };
+    this.webhooks.set(row.id, row);
+    return row;
+  }
+  async listWebhooks(organizationId: string): Promise<Webhook[]> {
+    return [...this.webhooks.values()]
+      .filter((w) => w.organizationId === organizationId)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+  async findWebhookById(id: string): Promise<Webhook | null> { return this.webhooks.get(id) ?? null; }
+  async deleteWebhook(id: string): Promise<void> {
+    if (!this.webhooks.has(id)) throw new ApiError(404, 'NOT_FOUND', 'Webhook not found');
+    this.webhooks.delete(id);
+  }
+  async storeInboundEvent(e: { eventId: string; type: string; payload: unknown }): Promise<InboundEvent> {
+    const existing = this.inboundEvents.get(e.eventId);
+    if (existing) return existing;
+    const row: InboundEvent = { eventId: e.eventId, type: e.type, payload: e.payload, receivedAt: this.now() };
+    this.inboundEvents.set(e.eventId, row);
+    return row;
+  }
+  async hasInboundEvent(eventId: string): Promise<boolean> { return this.inboundEvents.has(eventId); }
+  async getOrgBilling(organizationId: string): Promise<OrgBilling | null> {
+    return this.orgBilling.get(organizationId) ?? null;
+  }
+  async updateOrgBilling(organizationId: string, patch: OrgBillingPatch): Promise<OrgBilling> {
+    const current = this.orgBilling.get(organizationId) ?? { plan: 'free', status: 'none' };
+    const updated: OrgBilling = { ...current, ...patch };
+    this.orgBilling.set(organizationId, updated);
+    return updated;
+  }
+  async storeStripeEvent(event: { eventId: string; type: string }): Promise<void> {
+    this.stripeEvents.add(event.eventId);
+  }
+  async hasStripeEvent(eventId: string): Promise<boolean> {
+    return this.stripeEvents.has(eventId);
   }
   async close(): Promise<void> { /* nothing to close */ }
 }

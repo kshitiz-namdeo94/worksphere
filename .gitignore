@@ -14,6 +14,9 @@ dist/
 out/
 build/
 
+# Local object storage (Assessment 08 dev mode) — files under storage/ are local-only, never committed.
+storage/
+
 # Python
 __pycache__/
 *.pyc

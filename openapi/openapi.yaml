@@ -1,9 +1,25 @@
 openapi: 3.0.3
 info:
   title: WorkSphere API
-  version: 0.4.0
+  version: 0.5.0
   description: |
-    Multi-tenant project management API (Step 4). All routes are under /api/v1.
+    Multi-tenant project management API (Step 5, Assessment 08 — third-party
+    integrations). All routes are under /api/v1.
+
+    Integrations — every integration has two modes, and the API is honest
+    about which one is active; nothing is ever faked:
+    - Email: real SMTP when SMTP_HOST/SMTP_USER/SMTP_PASS are set, otherwise
+      a clearly-labelled log/outbox mode (delivered: false). See docs/evidence/step-05-integrations.md.
+    - Storage: real S3 when S3_BUCKET + AWS keys are set, otherwise local
+      storage under STORAGE_DIR (default ./storage). Attachment bytes are
+      uploaded/downloaded via the upload/download endpoints below.
+    - Webhooks: outbound subscriptions (HMAC-SHA256 signed, secret shown
+      once on creation) and an HMAC-verified inbound endpoint with replay
+      dedup. No calendar integration is built — the outbound webhook path
+      is the calendar-adjacent integration.
+    - Billing: Stripe TEST MODE ONLY, never real money. Checkout returns
+      503 BILLING_NOT_CONFIGURED when STRIPE_SECRET_KEY is unset; the org
+      plan only becomes 'pro' when a verified Stripe webhook confirms it.
 
     Realtime (Socket.IO, not REST): the API also runs a Socket.IO server on
     the same origin as the REST API (http://localhost:4000). Connect with the
@@ -23,7 +39,7 @@ servers:
   - url: http://localhost:4000/api/v1
   - url: http://localhost:8000/api/v1
     description: FastAPI analytics service — only the /analytics/delivery endpoint below is served here.
-tags: [Auth, Organizations, Projects, Tasks, Attachments, Analytics, Jobs]
+tags: [Auth, Organizations, Projects, Tasks, Attachments, Analytics, Jobs, Webhooks, Billing, Integrations]
 components:
   securitySchemes:
     bearerAuth: { type: http, scheme: bearer, bearerFormat: JWT }
@@ -69,7 +85,7 @@ components:
         version: { type: integer, example: 1, description: Optimistic-locking version. Send the version you read; a stale version returns 409 STALE_TASK_VERSION. }
     Attachment:
       type: object
-      description: Attachment metadata only (Step 2). No file bytes are stored by the API; storageKey is a placeholder the object-storage integration (Assessment 08) will resolve.
+      description: Attachment metadata (Step 5). File bytes are uploaded via POST /tasks/{taskId}/attachments/{attachmentId}/upload and downloaded via the matching /download endpoint; an attachment with no bytes yet returns 404 ATTACHMENT_BYTES_NOT_FOUND on download.
       properties:
         id: { type: string, format: uuid }
         taskId: { type: string, format: uuid }
@@ -166,6 +182,35 @@ components:
           properties:
             notifications: { type: array, items: { $ref: '#/components/schemas/FailedJob' } }
             reminders: { type: array, items: { $ref: '#/components/schemas/FailedJob' } }
+    OrgWebhook:
+      type: object
+      description: Outbound webhook subscription. The secret is NEVER returned by the list endpoint — it is shown once, on creation only (see CreatedWebhook).
+      properties:
+        id: { type: string, format: uuid }
+        organizationId: { type: string, format: uuid }
+        url: { type: string, format: uri, example: 'https://example.com/hooks/worksphere' }
+        events: { type: array, items: { type: string, enum: [task.created, task.updated, task.deleted, comment.added] } }
+        createdAt: { type: string, format: date-time }
+    CreatedWebhook:
+      allOf:
+        - { $ref: '#/components/schemas/OrgWebhook' }
+        - type: object
+          description: Creation response — the ONLY time the secret is returned. Store it now; it cannot be retrieved again.
+          properties:
+            secret: { type: string, description: 'HMAC signing secret (hex). Outbound deliveries carry X-WorkSphere-Signature (HMAC-SHA256 of the raw body) and X-WorkSphere-Event-Id.' }
+    BillingSubscription:
+      type: object
+      description: Stored billing state for an organisation. plan is 'free' and status 'none' until a verified Stripe webhook confirms a subscription. Stripe test mode only.
+      properties:
+        plan: { type: string, example: free, description: "'free' or 'pro'" }
+        status: { type: string, example: none, description: "'none' until a subscription exists, then the Stripe subscription status ('active', 'cancelled', …)" }
+        stripeCustomerId: { type: string, example: cus_test_123 }
+        stripeSubscriptionId: { type: string, example: sub_test_123 }
+    CheckoutResponse:
+      type: object
+      properties:
+        checkoutUrl: { type: string, format: uri, description: 'Real Stripe Checkout URL (test mode). Never faked — when Stripe is unconfigured the endpoint returns 503 BILLING_NOT_CONFIGURED instead.' }
+        sessionId: { type: string, example: cs_test_abc123 }
     RealtimePayload:
       type: object
       description: Payload of every Socket.IO broadcast event (see the realtime note in info.description).
@@ -480,6 +525,192 @@ paths:
       responses:
         '200': { description: '{ deleted: true, id }' }
         '403': { description: Member/auditor cannot delete attachments }
+  /tasks/{taskId}/attachments/{attachmentId}/upload:
+    post:
+      tags: [Attachments]
+      security: [{ bearerAuth: [] }]
+      summary: Upload file bytes for an attachment (Step 5)
+      description: |
+        Multipart upload (field "file"), max 10 MB. Allowlist: image/png,
+        image/jpeg, image/webp, application/pdf, text/plain, text/csv,
+        application/vnd.openxmlformats-officedocument.wordprocessingml.document.
+        Oversize or disallowed types return 400. Storage is S3 when
+        S3_BUCKET + AWS keys are set, otherwise local storage under
+        STORAGE_DIR — the response is honest about which one stored it.
+      parameters:
+        - { name: taskId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: attachmentId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file: { type: string, format: binary }
+      responses:
+        '200': { description: Updated attachment metadata (sizeBytes/contentType from the uploaded file) }
+        '400': { description: 'Oversize file or disallowed type (ATTACHMENT_TOO_LARGE / VALIDATION_ERROR)' }
+        '401': { description: Invalid or expired access token }
+        '403': { description: Not a member of this organisation }
+        '404': { description: Task or attachment not found }
+  /tasks/{taskId}/attachments/{attachmentId}/download:
+    get:
+      tags: [Attachments]
+      security: [{ bearerAuth: [] }]
+      summary: Download an attachment's stored bytes (Step 5)
+      parameters:
+        - { name: taskId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: attachmentId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: File bytes, with the stored content type }
+        '401': { description: Invalid or expired access token }
+        '403': { description: Not a member of this organisation }
+        '404': { description: 'Attachment not found, or no bytes stored yet (ATTACHMENT_BYTES_NOT_FOUND — metadata-only attachment)' }
+  /organizations/{orgId}/webhooks:
+    get:
+      tags: [Webhooks]
+      security: [{ bearerAuth: [] }]
+      summary: List outbound webhook subscriptions (org_owner only; secrets never listed)
+      parameters: [{ name: orgId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200': { description: Webhook subscriptions without secrets, content: { application/json: { schema: { type: object, properties: { success: { type: boolean }, data: { type: array, items: { $ref: '#/components/schemas/OrgWebhook' } } } } } } }
+        '401': { description: Invalid or expired access token }
+        '403': { description: Not org_owner }
+        '404': { description: Organisation not found }
+    post:
+      tags: [Webhooks]
+      security: [{ bearerAuth: [] }]
+      summary: Create an outbound webhook subscription (org_owner only; secret returned once)
+      description: |
+        Outbound deliveries POST the event JSON to `url` with headers
+        X-WorkSphere-Signature (HMAC-SHA256 of the raw body, keyed with the
+        subscription secret) and X-WorkSphere-Event-Id. The secret is in
+        the 201 response only — it is never returned again.
+      parameters: [{ name: orgId, in: path, required: true, schema: { type: string, format: uuid } }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [url, events]
+              properties:
+                url: { type: string, format: uri, example: 'https://example.com/hooks/worksphere' }
+                events: { type: array, items: { type: string, enum: [task.created, task.updated, task.deleted, comment.added] } }
+      responses:
+        '201': { description: 'Created webhook including the secret (once only)', content: { application/json: { schema: { type: object, properties: { success: { type: boolean }, data: { $ref: '#/components/schemas/CreatedWebhook' } } } } } }
+        '400': { description: Invalid URL or unknown event name }
+        '401': { description: Invalid or expired access token }
+        '403': { description: Not org_owner }
+        '404': { description: Organisation not found }
+  /organizations/{orgId}/webhooks/{webhookId}:
+    delete:
+      tags: [Webhooks]
+      security: [{ bearerAuth: [] }]
+      summary: Delete an outbound webhook subscription (org_owner only)
+      parameters:
+        - { name: orgId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: webhookId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: '{ deleted: true, id }' }
+        '401': { description: Invalid or expired access token }
+        '403': { description: Not org_owner }
+        '404': { description: Webhook not found }
+  /webhooks/incoming:
+    post:
+      tags: [Webhooks]
+      summary: Inbound webhook endpoint (HMAC-verified, no JWT)
+      description: |
+        No JWT — authentication is the X-WorkSphere-Signature header
+        (HMAC-SHA256 of the raw body, keyed with WEBHOOK_INBOUND_SECRET).
+        A replayed event id returns 200 { deduped: true } without
+        re-processing. Returns 503 WEBHOOK_NOT_CONFIGURED when
+        WEBHOOK_INBOUND_SECRET is unset.
+      parameters:
+        - { name: X-WorkSphere-Signature, in: header, required: true, schema: { type: string }, description: 'HMAC-SHA256 hex of the raw request body' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, type]
+              properties:
+                id: { type: string, description: 'Stable event id, used for dedup' }
+                type: { type: string, example: task.created }
+                organizationId: { type: string, format: uuid }
+      responses:
+        '200': { description: 'Processed, or { deduped: true } for a replayed event id' }
+        '400': { description: Invalid JSON, or missing id/type }
+        '401': { description: Bad or missing signature }
+        '503': { description: 'Inbound webhooks not configured (WEBHOOK_NOT_CONFIGURED)' }
+  /webhooks/stripe:
+    post:
+      tags: [Billing]
+      summary: Stripe webhook endpoint (signature-verified, no JWT; test mode only)
+      description: |
+        No JWT — authentication is the Stripe-Signature header, verified
+        with STRIPE_WEBHOOK_SECRET against the RAW body (express.raw).
+        Handles checkout.session.completed (plan 'pro', status 'active'),
+        customer.subscription.updated and customer.subscription.deleted
+        (status/plan updated idempotently). A replayed event id returns
+        200 { deduped: true } without re-applying. Stripe test mode only —
+        no real money is ever taken.
+      parameters:
+        - { name: Stripe-Signature, in: header, required: true, schema: { type: string }, description: 'Stripe signature header (t=…,v1=…)' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: A Stripe Event object (raw JSON, verified, not parsed by express.json first)
+      responses:
+        '200': { description: '{ received: true }, or { deduped: true } for a replayed event id' }
+        '400': { description: 'Bad or missing signature (INVALID_STRIPE_SIGNATURE)' }
+        '503': { description: 'Stripe webhooks not configured (BILLING_NOT_CONFIGURED — STRIPE_WEBHOOK_SECRET unset)' }
+  /organizations/{orgId}/billing/checkout:
+    post:
+      tags: [Billing]
+      security: [{ bearerAuth: [] }]
+      summary: Create a Stripe Checkout session for the Pro plan (org_owner only; test mode only)
+      description: |
+        Creates a real Stripe Checkout session (subscription, monthly Pro
+        plan, price from STRIPE_PRO_PRICE_ID) when STRIPE_SECRET_KEY is
+        set. When Stripe is not configured the endpoint returns 503
+        BILLING_NOT_CONFIGURED — it never returns a fake checkout URL.
+        Checkout alone does not upgrade the org: the plan becomes 'pro'
+        only when the Stripe webhook confirms checkout.session.completed.
+      parameters: [{ name: orgId, in: path, required: true, schema: { type: string, format: uuid } }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                email: { type: string, format: email, description: 'Defaults to the caller’s email' }
+                successUrl: { type: string, format: uri, description: 'Defaults to <frontend>/dashboard?billing=success' }
+                cancelUrl: { type: string, format: uri, description: 'Defaults to <frontend>/dashboard?billing=cancelled' }
+      responses:
+        '200': { description: '{ checkoutUrl, sessionId }', content: { application/json: { schema: { type: object, properties: { success: { type: boolean }, data: { $ref: '#/components/schemas/CheckoutResponse' } } } } } }
+        '401': { description: Invalid or expired access token }
+        '403': { description: Not org_owner }
+        '404': { description: Organisation not found }
+        '503': { description: 'Billing not configured (BILLING_NOT_CONFIGURED — STRIPE_SECRET_KEY or STRIPE_PRO_PRICE_ID unset)' }
+  /organizations/{orgId}/billing/subscription:
+    get:
+      tags: [Billing]
+      security: [{ bearerAuth: [] }]
+      summary: Current billing state for an organisation (org_owner only)
+      description: Returns the stored plan/status. Defaults to plan 'free', status 'none' when nothing is stored — this endpoint works even when Stripe is not configured.
+      parameters: [{ name: orgId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200': { description: Billing state, content: { application/json: { schema: { type: object, properties: { success: { type: boolean }, data: { $ref: '#/components/schemas/BillingSubscription' } } } } } }
+        '401': { description: Invalid or expired access token }
+        '403': { description: Not org_owner }
+        '404': { description: Organisation not found }
   /organizations/{orgId}/analytics/project-health:
     get:
       tags: [Analytics]

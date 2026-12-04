@@ -1,13 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import { Router } from 'express';
-import { badRequest, forbidden, notFound, ok } from '../errors';
+import multer from 'multer';
+import { ApiError, badRequest, forbidden, notFound, ok } from '../errors';
 import { auth, type AuthedRequest } from '../middleware/auth';
 import { MANAGE_ROLES, WRITE_ROLES, getMemberRole } from '../middleware/tenant';
 import { param, parsePagination, validateBody } from '../middleware/validate';
-import { attachmentSchema, commentSchema, taskSchema, taskUpdateSchema } from '../validation/schemas';
+import { ALLOWED_ATTACHMENT_TYPES, MAX_ATTACHMENT_BYTES, attachmentSchema, commentSchema, taskSchema, taskUpdateSchema } from '../validation/schemas';
 import { paginate, type Role, type Store, type Task, type TaskFilter } from '../db/types';
+import { createStorageProvider, type StorageProvider } from '../integrations/storage';
 import type { NotificationEvent, NotificationJobData } from '../jobs/handlers';
 import type { JobQueue } from '../jobs/queues';
+import { buildWebhookEvent } from '../integrations/webhooks';
+import { enqueueWebhookDeliveries, taskEventData } from './webhooks';
 import { getRealtime, type RealtimePayload } from '../realtime';
 
 /** Best-effort realtime emit — a failed emit must never break the HTTP response. */
@@ -102,7 +106,16 @@ function parseTaskFilter(req: AuthedRequest): TaskFilter {
 }
 
 /** Projects (flat) + tasks + comments + attachments. Tenant check on EVERY route via the resource's organisation. */
-export function projectRoutes(store: Store, jobQueue?: JobQueue): Router {
+export interface ProjectRoutesOptions {
+  /** Override the storage provider (tests pass a fake/Local provider). Defaults to createStorageProvider(): real S3 when configured, local disk otherwise. */
+  storageProvider?: StorageProvider;
+}
+
+/** Multer for attachment byte uploads: in-memory, 10MB limit (Step 2 rule). Type/size are validated in the handler. */
+const attachmentUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_ATTACHMENT_BYTES } });
+
+export function projectRoutes(store: Store, jobQueue?: JobQueue, options: ProjectRoutesOptions = {}): Router {
+  const storage = options.storageProvider ?? createStorageProvider();
   const r = Router();
   r.use(auth);
 
@@ -122,6 +135,8 @@ export function projectRoutes(store: Store, jobQueue?: JobQueue): Router {
       });
       await store.createActivity({ organizationId: project.organizationId, actorId: req.user!.id, entityType: 'task', entityId: task.id, action: 'created', changes: { title: task.title } });
       emitToProject(project.id, 'task:created', { organizationId: project.organizationId, projectId: project.id, taskId: task.id, actorId: req.user!.id, version: task.version, at: new Date().toISOString() });
+      // Outbound webhooks (Assessment 08, Part B): one delivery job per subscribed webhook.
+      await enqueueWebhookDeliveries(jobQueue, store, buildWebhookEvent({ id: randomUUID(), type: 'task.created', organizationId: project.organizationId, projectId: project.id, taskId: task.id, actorId: req.user!.id, data: taskEventData(task) }));
       if (task.assigneeId) {
         await enqueueNotification(jobQueue, notificationData(task, req.user!.id, 'task_created', task.assigneeId, `New task assigned: ${task.title}`, `You were assigned "${task.title}".`));
       }
@@ -163,6 +178,7 @@ export function projectRoutes(store: Store, jobQueue?: JobQueue): Router {
       const updated = await store.updateTaskOptimistic(task.id, expected, patch);
       await store.createActivity({ organizationId: task.organizationId, actorId: req.user!.id, entityType: 'task', entityId: task.id, action: 'updated', changes: { before: { version: task.version }, after: { version: updated.version } } });
       emitToProject(task.projectId, 'task:updated', { organizationId: task.organizationId, projectId: task.projectId, taskId: updated.id, actorId: req.user!.id, version: updated.version, at: new Date().toISOString() });
+      await enqueueWebhookDeliveries(jobQueue, store, buildWebhookEvent({ id: randomUUID(), type: 'task.updated', organizationId: task.organizationId, projectId: task.projectId, taskId: updated.id, actorId: req.user!.id, data: taskEventData(updated) }));
       const recipients = new Set<string>();
       const assigneeChanged = patch.assigneeId !== undefined && patch.assigneeId !== prevAssigneeId;
       const statusOrTitleChanged =
@@ -186,6 +202,7 @@ export function projectRoutes(store: Store, jobQueue?: JobQueue): Router {
       await store.deleteTask(task.id);
       await store.createActivity({ organizationId: task.organizationId, actorId: req.user!.id, entityType: 'task', entityId: task.id, action: 'deleted', changes: { title: task.title } });
       emitToProject(task.projectId, 'task:deleted', { organizationId: task.organizationId, projectId: task.projectId, taskId: task.id, actorId: req.user!.id, at: new Date().toISOString() });
+      await enqueueWebhookDeliveries(jobQueue, store, buildWebhookEvent({ id: randomUUID(), type: 'task.deleted', organizationId: task.organizationId, projectId: task.projectId, taskId: task.id, actorId: req.user!.id, data: taskEventData(task) }));
       ok(res, { deleted: true, id: task.id });
     } catch (e) { next(e); }
   });
@@ -197,6 +214,7 @@ export function projectRoutes(store: Store, jobQueue?: JobQueue): Router {
       await requireRole(store, req, task.organizationId, WRITE_ROLES);
       const c = await store.createComment(task.id, task.organizationId, req.user!.id, req.body.body);
       emitToProject(task.projectId, 'comment:added', { organizationId: task.organizationId, projectId: task.projectId, taskId: task.id, actorId: req.user!.id, at: new Date().toISOString() });
+      await enqueueWebhookDeliveries(jobQueue, store, buildWebhookEvent({ id: randomUUID(), type: 'comment.added', organizationId: task.organizationId, projectId: task.projectId, taskId: task.id, actorId: req.user!.id, data: taskEventData(task) }));
       if (task.assigneeId) {
         await enqueueNotification(jobQueue, notificationData(task, req.user!.id, 'comment_added', task.assigneeId, `New comment on ${task.title}`, req.body.body));
       }
@@ -240,12 +258,73 @@ export function projectRoutes(store: Store, jobQueue?: JobQueue): Router {
       ok(res, a);
     } catch (e) { next(e); }
   });
+  // Attachment bytes (Assessment 08, Part A). The metadata record must
+  // already exist (created via POST /attachments, Step 2); this endpoint
+  // stores the actual file bytes under
+  // `attachments/<taskId>/<attachmentId>-<fileName>` and updates the
+  // record with storageKey/sizeBytes/contentType. Any member may upload
+  // (same WRITE_ROLES rule as metadata creation). 10MB limit + allowlist
+  // (png/jpeg/webp/pdf/txt/csv/docx) are enforced with 400s.
+  r.post('/tasks/:taskId/attachments/:attachmentId/upload', async (req: AuthedRequest, res, next) => {
+    try {
+      const task = await loadTaskOr403(store, req);
+      await requireRole(store, req, task.organizationId, WRITE_ROLES);
+      const a = await store.findAttachmentById(param(req, 'attachmentId'));
+      if (!a || a.taskId !== task.id) throw notFound();
+      try {
+        await new Promise<void>((resolve, reject) => {
+          attachmentUpload.single('file')(req, res, (err: unknown) => (err ? reject(err) : resolve()));
+        });
+      } catch (e: unknown) {
+        if ((e as { code?: string }).code === 'LIMIT_FILE_SIZE') {
+          throw new ApiError(400, 'ATTACHMENT_TOO_LARGE', `Attachment must be at most ${MAX_ATTACHMENT_BYTES} bytes`);
+        }
+        throw badRequest('File upload failed');
+      }
+      const file = (req as AuthedRequest & { file?: Express.Multer.File }).file;
+      if (!file) throw badRequest('A file field named "file" is required');
+      if (!(ALLOWED_ATTACHMENT_TYPES as readonly string[]).includes(file.mimetype)) {
+        throw new ApiError(400, 'UNSUPPORTED_FILE_TYPE', `File type not allowed: ${file.mimetype}`);
+      }
+      const storageKey = `attachments/${task.id}/${a.id}-${a.fileName}`;
+      try {
+        await storage.put(storageKey, file.buffer, file.mimetype);
+      } catch (e) {
+        console.log(JSON.stringify({ level: 'error', message: 'Failed to store attachment bytes', attachmentId: a.id, error: String(e) }));
+        throw new ApiError(500, 'STORAGE_ERROR', 'Could not store attachment bytes');
+      }
+      const updated = await store.updateAttachment(a.id, { storageKey, sizeBytes: file.size, contentType: file.mimetype });
+      ok(res, updated);
+    } catch (e) { next(e); }
+  });
+  r.get('/tasks/:taskId/attachments/:attachmentId/download', async (req: AuthedRequest, res, next) => {
+    try {
+      const task = await loadTaskOr403(store, req);
+      const a = await store.findAttachmentById(param(req, 'attachmentId'));
+      if (!a || a.taskId !== task.id) throw notFound();
+      if (a.sizeBytes == null) {
+        throw new ApiError(404, 'ATTACHMENT_BYTES_NOT_FOUND', 'This attachment has no stored bytes yet (metadata only)');
+      }
+      const bytes = await storage.get(a.storageKey);
+      if (!bytes) {
+        throw new ApiError(404, 'ATTACHMENT_BYTES_NOT_FOUND', 'Attachment bytes not found');
+      }
+      res.setHeader('Content-Type', a.contentType ?? 'application/octet-stream');
+      res.setHeader('Content-Disposition', `attachment; filename="${a.fileName.replace(/"/g, '')}"`);
+      res.status(200).send(bytes);
+    } catch (e) { next(e); }
+  });
   r.delete('/tasks/:taskId/attachments/:attachmentId', async (req: AuthedRequest, res, next) => {
     try {
       const task = await loadTaskOr403(store, req);
       await requireRole(store, req, task.organizationId, MANAGE_ROLES);
       const a = await store.findAttachmentById(param(req, 'attachmentId'));
       if (!a || a.taskId !== task.id) throw notFound();
+      // Best-effort: delete the stored bytes too. A missing/gone object
+      // must never fail the metadata delete.
+      try { await storage.delete(a.storageKey); } catch (e) {
+        console.log(JSON.stringify({ level: 'error', message: 'Failed to delete attachment bytes (best-effort)', attachmentId: a.id, error: String(e) }));
+      }
       await store.deleteAttachment(a.id);
       ok(res, { deleted: true, id: a.id });
     } catch (e) { next(e); }
