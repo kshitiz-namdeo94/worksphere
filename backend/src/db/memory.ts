@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { ApiError } from '../errors';
-import type { Activity, Comment, Invitation, Membership, Milestone, Org, Project, RefreshToken, Role, Store, Task, User } from './types';
+import type { Activity, ActivityFilter, Attachment, Comment, Invitation, Membership, Milestone, Org, Project, ProjectFilter, RefreshToken, Role, Store, Task, TaskFilter, User } from './types';
+import { sortProjects, sortTasks } from './types';
 
 /**
  * In-memory store — used ONLY when DATABASE_URL is unset.
@@ -16,6 +17,7 @@ export class MemoryStore implements Store {
   private milestones = new Map<string, Milestone>();
   private tasks = new Map<string, Task>();
   private comments = new Map<string, Comment>();
+  private attachments = new Map<string, Attachment>();
   private activities: Activity[] = [];
   private refreshTokens = new Map<string, RefreshToken>();
   private now(): string { return new Date().toISOString(); }
@@ -66,10 +68,33 @@ export class MemoryStore implements Store {
     this.projects.set(p.id, p);
     return p;
   }
-  async listProjects(organizationId: string): Promise<Project[]> {
-    return [...this.projects.values()].filter((p) => p.organizationId === organizationId);
+  async listProjects(organizationId: string, filter?: ProjectFilter): Promise<Project[]> {
+    let rows = [...this.projects.values()].filter((p) => p.organizationId === organizationId);
+    if (filter?.search) {
+      const q = filter.search.toLowerCase();
+      rows = rows.filter((p) => p.name.toLowerCase().includes(q) || (p.description ?? '').toLowerCase().includes(q));
+    }
+    if (filter?.status) rows = rows.filter((p) => p.status === filter.status);
+    return sortProjects(rows, filter?.sortBy ?? 'created_at', filter?.sortOrder ?? 'desc');
   }
   async findProjectById(id: string): Promise<Project | null> { return this.projects.get(id) ?? null; }
+  async updateProject(id: string, patch: Partial<Pick<Project, 'name' | 'description' | 'status'>>): Promise<Project> {
+    const current = this.projects.get(id);
+    if (!current) throw new ApiError(404, 'NOT_FOUND', 'Project not found');
+    const updated: Project = { ...current, ...patch };
+    this.projects.set(id, updated);
+    return updated;
+  }
+  async deleteProject(id: string): Promise<void> {
+    const project = this.projects.get(id);
+    if (!project) throw new ApiError(404, 'NOT_FOUND', 'Project not found');
+    // Cascade in-memory (Postgres does this with ON DELETE CASCADE): tasks,
+    // their subtasks, comments and attachments, then milestones.
+    const taskIds = [...this.tasks.values()].filter((t) => t.projectId === id).map((t) => t.id);
+    for (const taskId of taskIds) await this.deleteTask(taskId);
+    for (const m of [...this.milestones.values()]) if (m.projectId === id) this.milestones.delete(m.id);
+    this.projects.delete(id);
+  }
   async createMilestone(organizationId: string, projectId: string, title: string, dueDate?: string): Promise<Milestone> {
     const m: Milestone = { id: randomUUID(), projectId, organizationId, title, dueDate, status: 'open' };
     this.milestones.set(m.id, m);
@@ -83,8 +108,25 @@ export class MemoryStore implements Store {
     this.tasks.set(row.id, row);
     return row;
   }
-  async listTasks(projectId: string, filter?: { status?: string }): Promise<Task[]> {
-    return [...this.tasks.values()].filter((t) => t.projectId === projectId && (!filter?.status || t.status === filter.status));
+  async listTasks(projectId: string, filter?: TaskFilter): Promise<Task[]> {
+    let rows = [...this.tasks.values()].filter((t) => t.projectId === projectId);
+    if (filter?.status) rows = rows.filter((t) => t.status === filter.status);
+    if (filter?.search) {
+      const q = filter.search.toLowerCase();
+      rows = rows.filter((t) => t.title.toLowerCase().includes(q));
+    }
+    if (filter?.assigneeId) rows = rows.filter((t) => t.assigneeId === filter.assigneeId);
+    if (filter?.priority) rows = rows.filter((t) => t.priority === filter.priority);
+    if (filter?.dueDate) rows = rows.filter((t) => t.dueDate === filter.dueDate);
+    if (filter?.dueBefore) rows = rows.filter((t) => t.dueDate !== null && t.dueDate !== undefined && t.dueDate < filter.dueBefore!);
+    if (filter?.dueAfter) rows = rows.filter((t) => t.dueDate !== null && t.dueDate !== undefined && t.dueDate > filter.dueAfter!);
+    if (filter?.parentTaskId) rows = rows.filter((t) => t.parentTaskId === filter.parentTaskId);
+    return sortTasks(rows, filter?.sortBy ?? 'created_at', filter?.sortOrder ?? 'asc');
+  }
+  async listSubtasks(parentTaskId: string): Promise<Task[]> {
+    return [...this.tasks.values()]
+      .filter((t) => t.parentTaskId === parentTaskId)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
   async findTaskById(id: string): Promise<Task | null> { return this.tasks.get(id) ?? null; }
   async updateTaskOptimistic(id: string, expectedVersion: number, patch: Partial<Task>): Promise<Task> {
@@ -97,6 +139,15 @@ export class MemoryStore implements Store {
     this.tasks.set(id, updated);
     return updated;
   }
+  async deleteTask(id: string): Promise<void> {
+    const task = this.tasks.get(id);
+    if (!task) throw new ApiError(404, 'NOT_FOUND', 'Task not found');
+    // Subtasks first (their parent is being removed), then comments/attachments.
+    for (const sub of [...this.tasks.values()]) if (sub.parentTaskId === id) await this.deleteTask(sub.id);
+    for (const c of [...this.comments.values()]) if (c.taskId === id) this.comments.delete(c.id);
+    for (const a of [...this.attachments.values()]) if (a.taskId === id) this.attachments.delete(a.id);
+    this.tasks.delete(id);
+  }
   async createComment(taskId: string, organizationId: string, authorId: string, body: string): Promise<Comment> {
     const c: Comment = { id: randomUUID(), taskId, organizationId, authorId, body, createdAt: this.now() };
     this.comments.set(c.id, c);
@@ -105,19 +156,43 @@ export class MemoryStore implements Store {
   async listComments(taskId: string): Promise<Comment[]> {
     return [...this.comments.values()].filter((c) => c.taskId === taskId);
   }
+  async createAttachment(a: Omit<Attachment, 'id' | 'createdAt'>): Promise<Attachment> {
+    const row: Attachment = { ...a, id: randomUUID(), createdAt: this.now() };
+    this.attachments.set(row.id, row);
+    return row;
+  }
+  async listAttachments(taskId: string): Promise<Attachment[]> {
+    return [...this.attachments.values()]
+      .filter((a) => a.taskId === taskId)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+  async findAttachmentById(id: string): Promise<Attachment | null> { return this.attachments.get(id) ?? null; }
+  async deleteAttachment(id: string): Promise<void> {
+    if (!this.attachments.has(id)) throw new ApiError(404, 'NOT_FOUND', 'Attachment not found');
+    this.attachments.delete(id);
+  }
   async createActivity(a: Omit<Activity, 'id' | 'createdAt'>): Promise<Activity> {
     const row: Activity = { ...a, id: randomUUID(), createdAt: this.now() };
     this.activities.push(row);
     return row;
   }
-  async listActivity(organizationId: string, limit = 50): Promise<Activity[]> {
-    return this.activities.filter((a) => a.organizationId === organizationId).slice(-limit).reverse();
+  async listActivity(organizationId: string, limit = 50, filter?: ActivityFilter): Promise<Activity[]> {
+    let rows = this.activities.filter((a) => a.organizationId === organizationId);
+    if (filter?.actorId) rows = rows.filter((a) => a.actorId === filter.actorId);
+    if (filter?.entityType) rows = rows.filter((a) => a.entityType === filter.entityType);
+    if (filter?.entityId) rows = rows.filter((a) => a.entityId === filter.entityId);
+    return rows.slice(-limit).reverse();
   }
   async storeRefreshToken(t: RefreshToken): Promise<void> { this.refreshTokens.set(t.tokenHash, t); }
   async findRefreshToken(tokenHash: string): Promise<RefreshToken | null> { return this.refreshTokens.get(tokenHash) ?? null; }
   async revokeRefreshToken(tokenHash: string): Promise<void> {
     const t = this.refreshTokens.get(tokenHash);
     if (t) this.refreshTokens.set(tokenHash, { ...t, revoked: true });
+  }
+  async revokeRefreshTokenFamily(familyId: string): Promise<void> {
+    for (const [hash, t] of this.refreshTokens) {
+      if (t.familyId === familyId) this.refreshTokens.set(hash, { ...t, revoked: true });
+    }
   }
   async close(): Promise<void> { /* nothing to close */ }
 }

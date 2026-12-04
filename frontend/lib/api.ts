@@ -24,4 +24,5 @@ export async function apiFetch<T>(path: string, options: RequestInit = {}): Prom
 export interface Org { id: string; name: string; slug: string; }
 export interface OrgWithRole { org: Org; role: string; }
 export interface Project { id: string; organizationId: string; name: string; description?: string; status: string; }
-export interface Task { id: string; title: string; description?: string; status: string; priority: string; version: number; assigneeId?: string | null; dueDate?: string | null; }
+export interface Task { id: string; title: string; description?: string; status: string; priority: string; version: number; assigneeId?: string | null; dueDate?: string | null; parentTaskId?: string | null; subtasks?: Task[]; }
+export interface Attachment { id: string; taskId: string; fileName: string; storageKey: string; contentType?: string | null; sizeBytes?: number | null; createdAt: string; }

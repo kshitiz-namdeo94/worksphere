@@ -8,6 +8,10 @@ export const config = {
   jwtAccessSecret: process.env.JWT_ACCESS_SECRET ?? 'dev-access-secret-change-me',
   jwtRefreshSecret: process.env.JWT_REFRESH_SECRET ?? 'dev-refresh-secret-change-me',
   serviceApiKey: process.env.SERVICE_API_KEY ?? '',
+  /** Rate limits (requests per 15 minutes, per IP) — see middleware/rateLimit.ts. */
+  rateLimitAuthMax: Number(process.env.RATE_LIMIT_AUTH_MAX ?? 20),
+  rateLimitApiMax: Number(process.env.RATE_LIMIT_API_MAX ?? 300),
+  rateLimitWindowMs: Number(process.env.RATE_LIMIT_WINDOW_MS ?? 15 * 60 * 1000),
 };
 
 if (config.nodeEnv === 'production' && config.jwtAccessSecret.includes('dev-')) {

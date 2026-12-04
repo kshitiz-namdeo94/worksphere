@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
 import { ApiError } from '../errors';
-import type { Activity, Comment, Invitation, Membership, Milestone, Org, Project, RefreshToken, Role, Store, Task, User } from './types';
+import type { Activity, ActivityFilter, Attachment, Comment, Invitation, Membership, Milestone, Org, Project, ProjectFilter, RefreshToken, Role, Store, Task, TaskFilter, User } from './types';
 
 /** Postgres implementation of Store. All queries are parameterised; multi-row writes use transactions. */
 export class PostgresStore implements Store {
@@ -9,7 +9,13 @@ export class PostgresStore implements Store {
   private toUser(r: Record<string, unknown>): User { return { id: r.id as string, email: r.email as string, passwordHash: r.password_hash as string, fullName: r.full_name as string, createdAt: (r.created_at as Date).toISOString() }; }
   private toOrg(r: Record<string, unknown>): Org { return { id: r.id as string, name: r.name as string, slug: r.slug as string, createdAt: (r.created_at as Date).toISOString() }; }
   private toTask(r: Record<string, unknown>): Task {
-    return { id: r.id as string, organizationId: r.organization_id as string, projectId: r.project_id as string, parentTaskId: r.parent_task_id as string | null, title: r.title as string, description: r.description as string | undefined, status: r.status as Task['status'], priority: r.priority as string, assigneeId: r.assignee_id as string | null, dueDate: r.due_date ? String(r.due_date) : null, version: r.version as number, createdAt: (r.created_at as Date).toISOString(), updatedAt: (r.updated_at as Date).toISOString() };
+    return { id: r.id as string, organizationId: r.organization_id as string, projectId: r.project_id as string, parentTaskId: r.parent_task_id as string | null, title: r.title as string, description: r.description as string | undefined, status: r.status as Task['status'], priority: r.priority as string, assigneeId: r.assignee_id as string | null, dueDate: r.due_date ? String(r.due_date).slice(0, 10) : null, version: r.version as number, createdAt: (r.created_at as Date).toISOString(), updatedAt: (r.updated_at as Date).toISOString() };
+  }
+  private toAttachment(r: Record<string, unknown>): Attachment {
+    return { id: r.id as string, taskId: r.task_id as string, organizationId: r.organization_id as string, fileName: r.file_name as string, storageKey: r.storage_key as string, contentType: r.content_type as string | null, sizeBytes: r.size_bytes === null || r.size_bytes === undefined ? null : Number(r.size_bytes), uploadedBy: r.uploaded_by as string | null, createdAt: (r.created_at as Date).toISOString() };
+  }
+  private toProject(r: Record<string, unknown>): Project {
+    return { id: r.id as string, organizationId: r.organization_id as string, name: r.name as string, description: r.description as string | undefined, status: r.status as string, ownerId: r.owner_id as string, createdAt: (r.created_at as Date).toISOString() };
   }
   async createUser(email: string, passwordHash: string, fullName: string): Promise<User> {
     try {
@@ -66,14 +72,33 @@ export class PostgresStore implements Store {
     const { rows } = await this.pool.query('INSERT INTO projects(organization_id,name,description,owner_id) VALUES($1,$2,$3,$4) RETURNING *', [organizationId, name, description ?? null, ownerId]);
     const r = rows[0]; return { id: r.id, organizationId: r.organization_id, name: r.name, description: r.description, status: r.status, ownerId: r.owner_id, createdAt: r.created_at.toISOString() };
   }
-  async listProjects(organizationId: string): Promise<Project[]> {
-    const { rows } = await this.pool.query('SELECT * FROM projects WHERE organization_id=$1 ORDER BY created_at DESC', [organizationId]);
-    return rows.map((r) => ({ id: r.id, organizationId: r.organization_id, name: r.name, description: r.description, status: r.status, ownerId: r.owner_id, createdAt: r.created_at.toISOString() }));
+  async listProjects(organizationId: string, filter?: ProjectFilter): Promise<Project[]> {
+    const params: unknown[] = [organizationId];
+    let sql = 'SELECT * FROM projects WHERE organization_id=$1';
+    if (filter?.search) { params.push(`%${filter.search}%`); sql += ` AND (name ILIKE $${params.length} OR COALESCE(description, '') ILIKE $${params.length})`; }
+    if (filter?.status) { params.push(filter.status); sql += ` AND status=$${params.length}`; }
+    const sortBy = filter?.sortBy === 'name' ? 'name' : 'created_at';
+    const sortOrder = filter?.sortOrder === 'asc' ? 'ASC' : 'DESC';
+    sql += ` ORDER BY ${sortBy} ${sortOrder}`;
+    const { rows } = await this.pool.query(sql, params);
+    return rows.map((r) => this.toProject(r));
   }
   async findProjectById(id: string): Promise<Project | null> {
     const { rows } = await this.pool.query('SELECT * FROM projects WHERE id=$1', [id]);
-    if (!rows[0]) return null;
-    const r = rows[0]; return { id: r.id, organizationId: r.organization_id, name: r.name, description: r.description, status: r.status, ownerId: r.owner_id, createdAt: r.created_at.toISOString() };
+    return rows[0] ? this.toProject(rows[0]) : null;
+  }
+  async updateProject(id: string, patch: Partial<Pick<Project, 'name' | 'description' | 'status'>>): Promise<Project> {
+    const { rows } = await this.pool.query(
+      'UPDATE projects SET name=COALESCE($2,name), description=COALESCE($3,description), status=COALESCE($4,status), updated_at=now() WHERE id=$1 RETURNING *',
+      [id, patch.name ?? null, patch.description ?? null, patch.status ?? null],
+    );
+    if (!rows[0]) throw new ApiError(404, 'NOT_FOUND', 'Project not found');
+    return this.toProject(rows[0]);
+  }
+  async deleteProject(id: string): Promise<void> {
+    // ON DELETE CASCADE removes tasks, comments, attachments and milestones.
+    const { rowCount } = await this.pool.query('DELETE FROM projects WHERE id=$1', [id]);
+    if (!rowCount) throw new ApiError(404, 'NOT_FOUND', 'Project not found');
   }
   async createMilestone(organizationId: string, projectId: string, title: string, dueDate?: string): Promise<Milestone> {
     const { rows } = await this.pool.query('INSERT INTO milestones(project_id,organization_id,title,due_date) VALUES($1,$2,$3,$4) RETURNING *', [projectId, organizationId, title, dueDate ?? null]);
@@ -87,10 +112,26 @@ export class PostgresStore implements Store {
     const { rows } = await this.pool.query('INSERT INTO tasks(organization_id,project_id,parent_task_id,title,description,status,priority,assignee_id,due_date) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *', [t.organizationId, t.projectId, t.parentTaskId ?? null, t.title, t.description ?? null, t.status, t.priority, t.assigneeId ?? null, t.dueDate ?? null]);
     return this.toTask(rows[0]);
   }
-  async listTasks(projectId: string, filter?: { status?: string }): Promise<Task[]> {
-    const { rows } = filter?.status
-      ? await this.pool.query('SELECT * FROM tasks WHERE project_id=$1 AND status=$2 ORDER BY created_at', [projectId, filter.status])
-      : await this.pool.query('SELECT * FROM tasks WHERE project_id=$1 ORDER BY created_at', [projectId]);
+  async listTasks(projectId: string, filter?: TaskFilter): Promise<Task[]> {
+    const params: unknown[] = [projectId];
+    let sql = 'SELECT * FROM tasks WHERE project_id=$1';
+    const add = (clause: string, value: unknown) => { params.push(value); sql += ` AND ${clause.replace('$?', `$${params.length}`)}`; };
+    if (filter?.status) add('status=$?', filter.status);
+    if (filter?.search) add('title ILIKE $?', `%${filter.search}%`);
+    if (filter?.assigneeId) add('assignee_id=$?', filter.assigneeId);
+    if (filter?.priority) add('priority=$?', filter.priority);
+    if (filter?.dueDate) add('due_date=$?', filter.dueDate);
+    if (filter?.dueBefore) add('due_date < $?', filter.dueBefore);
+    if (filter?.dueAfter) add('due_date > $?', filter.dueAfter);
+    if (filter?.parentTaskId) add('parent_task_id=$?', filter.parentTaskId);
+    const sortBy = filter?.sortBy === 'due_date' ? 'due_date' : 'created_at';
+    const sortOrder = filter?.sortOrder === 'desc' ? 'DESC' : 'ASC';
+    sql += sortBy === 'due_date' ? ` ORDER BY due_date ${sortOrder} NULLS LAST, created_at ASC` : ` ORDER BY created_at ${sortOrder}`;
+    const { rows } = await this.pool.query(sql, params);
+    return rows.map((r) => this.toTask(r));
+  }
+  async listSubtasks(parentTaskId: string): Promise<Task[]> {
+    const { rows } = await this.pool.query('SELECT * FROM tasks WHERE parent_task_id=$1 ORDER BY created_at', [parentTaskId]);
     return rows.map((r) => this.toTask(r));
   }
   async findTaskById(id: string): Promise<Task | null> {
@@ -108,6 +149,11 @@ export class PostgresStore implements Store {
     if (!existing) throw new ApiError(404, 'NOT_FOUND', 'Task not found');
     throw new ApiError(409, 'STALE_TASK_VERSION', `Task was updated by someone else (expected version ${expectedVersion}, current ${existing.version}). Reload and retry.`);
   }
+  async deleteTask(id: string): Promise<void> {
+    // ON DELETE CASCADE removes subtasks, comments and attachments.
+    const { rowCount } = await this.pool.query('DELETE FROM tasks WHERE id=$1', [id]);
+    if (!rowCount) throw new ApiError(404, 'NOT_FOUND', 'Task not found');
+  }
   async createComment(taskId: string, organizationId: string, authorId: string, body: string): Promise<Comment> {
     const { rows } = await this.pool.query('INSERT INTO comments(task_id,organization_id,author_id,body) VALUES($1,$2,$3,$4) RETURNING *', [taskId, organizationId, authorId, body]);
     const r = rows[0]; return { id: r.id, taskId: r.task_id, organizationId: r.organization_id, authorId: r.author_id, body: r.body, createdAt: r.created_at.toISOString() };
@@ -116,24 +162,54 @@ export class PostgresStore implements Store {
     const { rows } = await this.pool.query('SELECT * FROM comments WHERE task_id=$1 ORDER BY created_at', [taskId]);
     return rows.map((r) => ({ id: r.id, taskId: r.task_id, organizationId: r.organization_id, authorId: r.author_id, body: r.body, createdAt: r.created_at.toISOString() }));
   }
+  async createAttachment(a: Omit<Attachment, 'id' | 'createdAt'>): Promise<Attachment> {
+    const { rows } = await this.pool.query(
+      'INSERT INTO attachments(task_id,organization_id,file_name,storage_key,content_type,size_bytes,uploaded_by) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *',
+      [a.taskId, a.organizationId, a.fileName, a.storageKey, a.contentType ?? null, a.sizeBytes ?? null, a.uploadedBy ?? null],
+    );
+    return this.toAttachment(rows[0]);
+  }
+  async listAttachments(taskId: string): Promise<Attachment[]> {
+    const { rows } = await this.pool.query('SELECT * FROM attachments WHERE task_id=$1 ORDER BY created_at', [taskId]);
+    return rows.map((r) => this.toAttachment(r));
+  }
+  async findAttachmentById(id: string): Promise<Attachment | null> {
+    const { rows } = await this.pool.query('SELECT * FROM attachments WHERE id=$1', [id]);
+    return rows[0] ? this.toAttachment(rows[0]) : null;
+  }
+  async deleteAttachment(id: string): Promise<void> {
+    const { rowCount } = await this.pool.query('DELETE FROM attachments WHERE id=$1', [id]);
+    if (!rowCount) throw new ApiError(404, 'NOT_FOUND', 'Attachment not found');
+  }
   async createActivity(a: Omit<Activity, 'id' | 'createdAt'>): Promise<Activity> {
     const { rows } = await this.pool.query('INSERT INTO activity_events(organization_id,actor_id,entity_type,entity_id,action,changes) VALUES($1,$2,$3,$4,$5,$6) RETURNING *', [a.organizationId, a.actorId ?? null, a.entityType, a.entityId, a.action, JSON.stringify(a.changes ?? null)]);
     const r = rows[0]; return { id: r.id, organizationId: r.organization_id, actorId: r.actor_id, entityType: r.entity_type, entityId: r.entity_id, action: r.action, changes: r.changes, createdAt: r.created_at.toISOString() };
   }
-  async listActivity(organizationId: string, limit = 50): Promise<Activity[]> {
-    const { rows } = await this.pool.query('SELECT * FROM activity_events WHERE organization_id=$1 ORDER BY created_at DESC LIMIT $2', [organizationId, limit]);
+  async listActivity(organizationId: string, limit = 50, filter?: ActivityFilter): Promise<Activity[]> {
+    const params: unknown[] = [organizationId];
+    let sql = 'SELECT * FROM activity_events WHERE organization_id=$1';
+    const add = (clause: string, value: unknown) => { params.push(value); sql += ` AND ${clause.replace('$?', `$${params.length}`)}`; };
+    if (filter?.actorId) add('actor_id=$?', filter.actorId);
+    if (filter?.entityType) add('entity_type=$?', filter.entityType);
+    if (filter?.entityId) add('entity_id=$?', filter.entityId);
+    params.push(limit);
+    sql += ` ORDER BY created_at DESC LIMIT $${params.length}`;
+    const { rows } = await this.pool.query(sql, params);
     return rows.map((r) => ({ id: r.id, organizationId: r.organization_id, actorId: r.actor_id, entityType: r.entity_type, entityId: r.entity_id, action: r.action, changes: r.changes, createdAt: r.created_at.toISOString() }));
   }
   async storeRefreshToken(t: RefreshToken): Promise<void> {
-    await this.pool.query('INSERT INTO refresh_tokens(user_id,token_hash,expires_at) VALUES($1,$2,to_timestamp($3/1000)) ON CONFLICT (token_hash) DO NOTHING', [t.userId, t.tokenHash, t.expiresAt]);
+    await this.pool.query('INSERT INTO refresh_tokens(user_id,token_hash,family_id,expires_at) VALUES($1,$2,$3,to_timestamp($4/1000)) ON CONFLICT (token_hash) DO NOTHING', [t.userId, t.tokenHash, t.familyId, t.expiresAt]);
   }
   async findRefreshToken(tokenHash: string): Promise<RefreshToken | null> {
     const { rows } = await this.pool.query('SELECT * FROM refresh_tokens WHERE token_hash=$1', [tokenHash]);
     if (!rows[0]) return null;
-    return { userId: rows[0].user_id, tokenHash, expiresAt: new Date(rows[0].expires_at).getTime(), revoked: Boolean(rows[0].revoked_at) };
+    return { userId: rows[0].user_id, tokenHash, familyId: rows[0].family_id ?? '', expiresAt: new Date(rows[0].expires_at).getTime(), revoked: Boolean(rows[0].revoked_at) };
   }
   async revokeRefreshToken(tokenHash: string): Promise<void> {
     await this.pool.query('UPDATE refresh_tokens SET revoked_at=now() WHERE token_hash=$1', [tokenHash]);
+  }
+  async revokeRefreshTokenFamily(familyId: string): Promise<void> {
+    await this.pool.query('UPDATE refresh_tokens SET revoked_at=now() WHERE family_id=$1', [familyId]);
   }
   async close(): Promise<void> { await this.pool.end(); }
 }

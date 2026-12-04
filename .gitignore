@@ -1,9 +1,20 @@
+# Dependencies
 node_modules/
+**/node_modules/
+
+# Env / secrets - NEVER commit real .env
 .env
 .env.local
+.env.*.local
+
+# Build outputs
 dist/
+**/dist/
 .next/
 out/
+build/
+
+# Python
 __pycache__/
 *.pyc
 .venv/
@@ -11,4 +22,11 @@ venv/
 .pytest_cache/
 coverage/
 *.log
+
+# OS / editor
 .DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+*.tsbuildinfo

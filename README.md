@@ -1,14 +1,18 @@
 # WorkSphere
 
 Multi-Tenant Project Management & Workflow Automation Platform.
-Step 1 foundation — Assessments 01–06 started, 02/03/04 core paths working
-in-memory when no database is configured, with real PostgreSQL migrations
-ready for Docker / production.
+Step 2 full core API — Assessments 02, 03, 04. The API works in-memory
+when no database is configured, with real PostgreSQL migrations and a
+CI job that runs the integration tests against a real postgres:16.
 
-> **Status:** Step 1. Working: Next.js frontend, Express API (auth, orgs,
-> invitations, projects, milestones, tasks with optimistic locking, comments,
-> activity), PostgreSQL schema + seed, FastAPI analytics + streaming Python
-> processor, Docker Compose, CI. Not yet built: real-time (Socket/BullMQ
+> **Status:** Step 2. Working: Next.js 14.2.35 frontend, Express API (auth
+> with refresh-token reuse detection, orgs, invitations, projects with
+> update/delete + search/sort, milestones, tasks with optimistic locking,
+> search/filter/sort, subtasks, delete, comments, attachment metadata,
+> activity with filters, rate limiting), PostgreSQL schema + seed +
+> migration 002 (refresh-token families, search indexes), FastAPI analytics
+> + streaming Python processor, Docker Compose, CI (including a
+> postgres-integration job). Not yet built: real-time (Socket/BullMQ
 > workers beyond a skeleton worker), third-party email/storage/payment
 > integrations, production deployment. Those are later assessments — they
 > are omitted, not mocked.
@@ -84,10 +88,23 @@ or locally: `psql "$DATABASE_URL" -f db/seed.sql`
 ## Tests
 
 ```bash
-cd backend && npm test            # Jest + Supertest
+cd backend && npm test            # Jest + Supertest (23 passed, 4 skipped locally)
 cd analytics && python3 -m pytest -q
 cd frontend && npx tsc --noEmit   # typecheck (Next build: npm run build)
 ```
+
+The 4 skipped backend tests are the Postgres integration suite
+(`backend/tests/postgres.test.ts`): they run only when `DATABASE_URL` is
+set. In CI the `postgres-integration` job starts a postgres:16 service
+container and sets it, so the suite applies migrations 001 + 002 and the
+seed and exercises the PostgresStore against a real database.
+
+Rate limits: auth routes 20 requests / 15 min / IP, other API routes
+300 / 15 min / IP (env: `RATE_LIMIT_AUTH_MAX`, `RATE_LIMIT_API_MAX`,
+`RATE_LIMIT_WINDOW_MS`). Over the limit: 429 `RATE_LIMITED`.
+
+Refresh tokens belong to a family: replaying an already-rotated token
+revokes the whole family and logs a `refresh_token_reuse` event.
 
 ## Deploy
 
@@ -99,5 +116,7 @@ network, and verify a backup restore before going live.
 
 ## API docs
 
-- OpenAPI starter: `openapi/openapi.yaml`
+- OpenAPI spec (Step 2, v0.2.0): `openapi/openapi.yaml`
+- Evidence reports: `docs/evidence/step-01-foundation.md`,
+  `docs/evidence/step-02-full-api.md`
 - FastAPI docs (when running): http://localhost:8000/docs

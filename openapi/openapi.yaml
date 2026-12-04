@@ -1,11 +1,11 @@
 openapi: 3.0.3
 info:
   title: WorkSphere API
-  version: 0.1.0
-  description: Multi-tenant project management API (Step 1 starter). All routes are under /api/v1.
+  version: 0.2.0
+  description: Multi-tenant project management API (Step 2). All routes are under /api/v1.
 servers:
   - url: http://localhost:4000/api/v1
-tags: [Auth, Organizations, Projects, Tasks]
+tags: [Auth, Organizations, Projects, Tasks, Attachments]
 components:
   securitySchemes:
     bearerAuth: { type: http, scheme: bearer, bearerFormat: JWT }
@@ -19,6 +19,16 @@ components:
           properties:
             code: { type: string, example: VALIDATION_ERROR }
             message: { type: string }
+    RateLimited:
+      type: object
+      description: Returned with HTTP 429 when a rate limit is hit (auth routes are stricter than the API-wide limit).
+      properties:
+        success: { type: boolean, example: false }
+        error:
+          type: object
+          properties:
+            code: { type: string, example: RATE_LIMITED }
+            message: { type: string, example: 'Too many requests, try again later' }
     Pagination:
       type: object
       properties:
@@ -32,10 +42,25 @@ components:
         id: { type: string, format: uuid }
         organizationId: { type: string, format: uuid }
         projectId: { type: string, format: uuid }
+        parentTaskId: { type: string, format: uuid, nullable: true, description: Set for subtasks }
         title: { type: string, example: Design homepage }
         status: { type: string, enum: [todo, in_progress, in_review, done, blocked] }
         priority: { type: string, enum: [low, medium, high, urgent] }
+        assigneeId: { type: string, format: uuid, nullable: true }
+        dueDate: { type: string, format: date, nullable: true }
         version: { type: integer, example: 1, description: Optimistic-locking version. Send the version you read; a stale version returns 409 STALE_TASK_VERSION. }
+    Attachment:
+      type: object
+      description: Attachment metadata only (Step 2). No file bytes are stored by the API; storageKey is a placeholder the object-storage integration (Assessment 08) will resolve.
+      properties:
+        id: { type: string, format: uuid }
+        taskId: { type: string, format: uuid }
+        organizationId: { type: string, format: uuid }
+        fileName: { type: string, example: brief.pdf }
+        storageKey: { type: string, example: 'attachments/<taskId>/<uuid>-brief.pdf' }
+        contentType: { type: string, example: application/pdf, description: 'Allowlisted only: image/png, image/jpeg, image/webp, application/pdf, text/plain, text/csv, application/vnd.openxmlformats-officedocument.wordprocessingml.document' }
+        sizeBytes: { type: integer, example: 12345, description: '1 to 10485760 (10 MB)' }
+        uploadedBy: { type: string, format: uuid, nullable: true }
 paths:
   /auth/register:
     post:
@@ -56,6 +81,7 @@ paths:
         '201': { description: Created — returns accessToken (15 min), refreshToken, user }
         '400': { description: Validation error, content: { application/json: { schema: { $ref: '#/components/schemas/ApiError' } } } }
         '409': { description: Email already registered }
+        '429': { description: Rate limited, content: { application/json: { schema: { $ref: '#/components/schemas/RateLimited' } } } }
   /auth/login:
     post:
       tags: [Auth]
@@ -73,10 +99,12 @@ paths:
       responses:
         '200': { description: Tokens issued }
         '401': { description: Invalid email or password }
+        '429': { description: Rate limited, content: { application/json: { schema: { $ref: '#/components/schemas/RateLimited' } } } }
   /auth/refresh:
     post:
       tags: [Auth]
       summary: Rotate a refresh token
+      description: The presented token is revoked and a new pair is issued in the same token family. Presenting an already-revoked token is treated as reuse and revokes the whole family (401).
       requestBody:
         required: true
         content:
@@ -87,7 +115,31 @@ paths:
               properties: { refreshToken: { type: string } }
       responses:
         '200': { description: New token pair; the old refresh token is revoked }
-        '401': { description: Invalid or expired refresh token }
+        '401': { description: Invalid, expired, or reused refresh token }
+        '429': { description: Rate limited, content: { application/json: { schema: { $ref: '#/components/schemas/RateLimited' } } } }
+  /auth/logout:
+    post:
+      tags: [Auth]
+      security: [{ bearerAuth: [] }]
+      summary: Log out (revoke a refresh token)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refreshToken]
+              properties: { refreshToken: { type: string } }
+      responses:
+        '200': { description: Logged out }
+  /auth/me:
+    get:
+      tags: [Auth]
+      security: [{ bearerAuth: [] }]
+      summary: Current user
+      responses:
+        '200': { description: User id, email, fullName }
+        '401': { description: Invalid or expired access token }
   /organizations:
     get:
       tags: [Organizations]
@@ -113,29 +165,103 @@ paths:
     get:
       tags: [Projects]
       security: [{ bearerAuth: [] }]
-      summary: List projects in an organisation (paginated)
+      summary: List projects in an organisation (paginated, searchable, sortable)
       parameters:
         - { name: orgId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: search, in: query, schema: { type: string }, description: Matches project name or description (case-insensitive) }
+        - { name: status, in: query, schema: { type: string, enum: [active, archived, completed] } }
+        - { name: sortBy, in: query, schema: { type: string, enum: [name, created_at], default: created_at } }
+        - { name: sortOrder, in: query, schema: { type: string, enum: [asc, desc], default: desc } }
         - { name: page, in: query, schema: { type: integer, default: 1 } }
         - { name: limit, in: query, schema: { type: integer, default: 20 } }
       responses:
         '200': { description: Paginated projects, content: { application/json: { schema: { type: object, properties: { success: { type: boolean }, data: { type: array, items: { type: object } }, pagination: { $ref: '#/components/schemas/Pagination' } } } } } }
         '403': { description: Not a member of this organisation }
+    post:
+      tags: [Projects]
+      security: [{ bearerAuth: [] }]
+      summary: Create a project (org_owner or project_manager)
+      parameters: [{ name: orgId, in: path, required: true, schema: { type: string, format: uuid } }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+                description: { type: string }
+      responses:
+        '201': { description: Created }
+        '403': { description: Role does not allow this action (member/auditor) }
+  /organizations/{orgId}/projects/{projectId}:
+    patch:
+      tags: [Projects]
+      security: [{ bearerAuth: [] }]
+      summary: Update a project (org_owner or project_manager)
+      parameters:
+        - { name: orgId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: projectId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                description: { type: string, nullable: true }
+                status: { type: string, enum: [active, archived, completed] }
+      responses:
+        '200': { description: Updated project }
+        '400': { description: No fields to update }
+        '403': { description: Not a member, wrong organisation, or role does not allow this action }
+    delete:
+      tags: [Projects]
+      security: [{ bearerAuth: [] }]
+      summary: Delete a project and its tasks (org_owner only; cascades to tasks, comments, attachments, milestones)
+      parameters:
+        - { name: orgId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: projectId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: '{ deleted: true, id }' }
+        '403': { description: Not org_owner }
+  /organizations/{orgId}/activity:
+    get:
+      tags: [Organizations]
+      security: [{ bearerAuth: [] }]
+      summary: Activity / audit for an organisation, filterable by actor and entity
+      parameters:
+        - { name: orgId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: actorId, in: query, schema: { type: string, format: uuid } }
+        - { name: entityType, in: query, schema: { type: string, example: task } }
+        - { name: entityId, in: query, schema: { type: string, format: uuid } }
+      responses: { '200': { description: Most recent 50 activity events } }
   /projects/{projectId}/tasks:
     get:
       tags: [Tasks]
       security: [{ bearerAuth: [] }]
-      summary: List tasks in a project
+      summary: List tasks in a project (search, filter, sort, paginated)
       parameters:
         - { name: projectId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: search, in: query, schema: { type: string }, description: Matches task title (case-insensitive) }
         - { name: status, in: query, schema: { type: string, enum: [todo, in_progress, in_review, done, blocked] } }
+        - { name: priority, in: query, schema: { type: string, enum: [low, medium, high, urgent] } }
+        - { name: assigneeId, in: query, schema: { type: string, format: uuid } }
+        - { name: dueDate, in: query, schema: { type: string, format: date } }
+        - { name: dueBefore, in: query, schema: { type: string, format: date } }
+        - { name: dueAfter, in: query, schema: { type: string, format: date } }
+        - { name: parentTaskId, in: query, schema: { type: string, format: uuid }, description: List subtasks of one task }
+        - { name: sortBy, in: query, schema: { type: string, enum: [due_date, created_at], default: created_at } }
+        - { name: sortOrder, in: query, schema: { type: string, enum: [asc, desc], default: asc } }
         - { name: page, in: query, schema: { type: integer, default: 1 } }
         - { name: limit, in: query, schema: { type: integer, default: 20 } }
-      responses: { '200': { description: Paginated tasks }, '403': { description: Not a member } }
+      responses: { '200': { description: Paginated tasks }, '400': { description: Invalid filter value }, '403': { description: Not a member } }
     post:
       tags: [Tasks]
       security: [{ bearerAuth: [] }]
-      summary: Create a task
+      summary: Create a task (member or above; auditor is read-only)
       parameters: [{ name: projectId, in: path, required: true, schema: { type: string, format: uuid } }]
       requestBody:
         required: true
@@ -149,8 +275,19 @@ paths:
                 description: { type: string }
                 status: { type: string, enum: [todo, in_progress, in_review, done, blocked] }
                 priority: { type: string, enum: [low, medium, high, urgent] }
-      responses: { '201': { description: Created, version 1 } }
+                assigneeId: { type: string, format: uuid, nullable: true }
+                dueDate: { type: string, format: date, nullable: true }
+                parentTaskId: { type: string, format: uuid, nullable: true, description: Create as a subtask }
+      responses: { '201': { description: Created, version 1 }, '403': { description: Auditor cannot create tasks } }
   /tasks/{taskId}:
+    get:
+      tags: [Tasks]
+      security: [{ bearerAuth: [] }]
+      summary: Get a task, including its subtasks
+      parameters: [{ name: taskId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200': { description: Task with a `subtasks` array }
+        '404': { description: Not found (also returned for another tenant's task) }
     patch:
       tags: [Tasks]
       security: [{ bearerAuth: [] }]
@@ -169,4 +306,61 @@ paths:
                 version: { type: integer, example: 1, description: Version read by the client }
       responses:
         '200': { description: Updated, version incremented }
+        '403': { description: Auditor cannot update tasks }
         '409': { description: STALE_TASK_VERSION — reload and retry }
+    delete:
+      tags: [Tasks]
+      security: [{ bearerAuth: [] }]
+      summary: Delete a task and its subtasks (org_owner or project_manager)
+      parameters: [{ name: taskId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200': { description: '{ deleted: true, id }' }
+        '403': { description: Member/auditor cannot delete tasks }
+  /tasks/{taskId}/attachments:
+    get:
+      tags: [Attachments]
+      security: [{ bearerAuth: [] }]
+      summary: List attachment metadata for a task
+      parameters: [{ name: taskId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses: { '200': { description: Attachment metadata, content: { application/json: { schema: { type: object, properties: { success: { type: boolean }, data: { type: array, items: { $ref: '#/components/schemas/Attachment' } } } } } } } }
+    post:
+      tags: [Attachments]
+      security: [{ bearerAuth: [] }]
+      summary: Record attachment metadata (member or above; no file bytes are uploaded in Step 2)
+      parameters: [{ name: taskId, in: path, required: true, schema: { type: string, format: uuid } }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fileName, contentType, sizeBytes]
+              properties:
+                fileName: { type: string, example: brief.pdf, description: Plain file name — no slashes or '..' }
+                contentType: { type: string, example: application/pdf }
+                sizeBytes: { type: integer, example: 12345, description: '1 to 10485760' }
+                storageKey: { type: string, description: Optional; generated as attachments/<taskId>/<uuid>-<fileName> when omitted }
+      responses:
+        '201': { description: Created attachment metadata }
+        '400': { description: Invalid type, oversized file, or path-like fileName }
+  /tasks/{taskId}/attachments/{attachmentId}:
+    get:
+      tags: [Attachments]
+      security: [{ bearerAuth: [] }]
+      summary: Get one attachment's metadata
+      parameters:
+        - { name: taskId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: attachmentId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Attachment metadata }
+        '404': { description: Not found }
+    delete:
+      tags: [Attachments]
+      security: [{ bearerAuth: [] }]
+      summary: Delete attachment metadata (org_owner or project_manager)
+      parameters:
+        - { name: taskId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: attachmentId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: '{ deleted: true, id }' }
+        '403': { description: Member/auditor cannot delete attachments }

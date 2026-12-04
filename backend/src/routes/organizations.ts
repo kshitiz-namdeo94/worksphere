@@ -2,12 +2,15 @@ import { createHash, randomBytes } from 'node:crypto';
 import { Router } from 'express';
 import { forbidden, notFound, ok } from '../errors';
 import { auth, type AuthedRequest } from '../middleware/auth';
-import { requireOrgMember } from '../middleware/tenant';
+import { MANAGE_ROLES, OWNER_ROLES, requireOrgMember, requireOrgRole } from '../middleware/tenant';
 import { param, parsePagination, validateBody } from '../middleware/validate';
-import { invitationSchema, milestoneSchema, orgSchema, projectSchema } from '../validation/schemas';
-import { paginate, type Store } from '../db/types';
+import { invitationSchema, milestoneSchema, orgSchema, projectSchema, projectUpdateSchema } from '../validation/schemas';
+import { paginate, type ProjectFilter, type Store } from '../db/types';
 
-/** Organisations, invitations, projects, milestones — all tenant-checked. */
+/** Organisations, invitations, projects, milestones — all tenant-checked.
+ *  Role rules (Assessment 04): auditor is read-only; invitations, project
+ *  creation and milestones need org_owner/project_manager; deleting a
+ *  project needs org_owner. See middleware/tenant.ts for the matrix. */
 export function orgRoutes(store: Store): Router {
   const r = Router();
   r.use(auth);
@@ -24,12 +27,14 @@ export function orgRoutes(store: Store): Router {
   });
 
   const member = requireOrgMember(store, (req) => param(req, 'orgId'));
+  const manage = requireOrgRole(store, (req) => param(req, 'orgId'), MANAGE_ROLES);
+  const ownerOnly = requireOrgRole(store, (req) => param(req, 'orgId'), OWNER_ROLES);
   r.get('/:orgId', member, async (req, res, next) => {
     try { const org = await store.findOrgById(param(req, 'orgId')); if (!org) return next(notFound()); ok(res, org); } catch (e) { next(e); }
   });
 
-  // Invitations
-  r.post('/:orgId/invitations', member, validateBody(invitationSchema), async (req: AuthedRequest, res, next) => {
+  // Invitations — org_owner / project_manager only (a plain member cannot invite).
+  r.post('/:orgId/invitations', manage, validateBody(invitationSchema), async (req: AuthedRequest, res, next) => {
     try {
       const token = randomBytes(24).toString('hex');
       const inv = await store.createInvitation({
@@ -46,8 +51,8 @@ export function orgRoutes(store: Store): Router {
     try { ok(res, await store.listInvitations(param(req, 'orgId'))); } catch (e) { next(e); }
   });
 
-  // Projects
-  r.post('/:orgId/projects', member, validateBody(projectSchema), async (req: AuthedRequest, res, next) => {
+  // Projects — create needs org_owner/project_manager; list is any member.
+  r.post('/:orgId/projects', manage, validateBody(projectSchema), async (req: AuthedRequest, res, next) => {
     try {
       const project = await store.createProject(param(req, 'orgId'), req.body.name, req.body.description, req.user!.id);
       await store.createActivity({ organizationId: param(req, 'orgId'), actorId: req.user!.id, entityType: 'project', entityId: project.id, action: 'created', changes: { name: project.name } });
@@ -57,13 +62,38 @@ export function orgRoutes(store: Store): Router {
   r.get('/:orgId/projects', member, async (req, res, next) => {
     try {
       const { page, limit } = parsePagination(req);
-      ok(res, paginate(await store.listProjects(param(req, 'orgId')), page, limit).data, 200,
-        paginate(await store.listProjects(param(req, 'orgId')), page, limit).pagination);
+      const filter: ProjectFilter = {
+        search: req.query.search ? String(req.query.search) : undefined,
+        status: req.query.status ? String(req.query.status) : undefined,
+        sortBy: req.query.sortBy === 'name' ? 'name' : 'created_at',
+        sortOrder: req.query.sortOrder === 'asc' ? 'asc' : 'desc',
+      };
+      const all = await store.listProjects(param(req, 'orgId'), filter);
+      const { data, pagination } = paginate(all, page, limit);
+      ok(res, data, 200, pagination);
+    } catch (e) { next(e); }
+  });
+  r.patch('/:orgId/projects/:projectId', manage, validateBody(projectUpdateSchema), async (req: AuthedRequest, res, next) => {
+    try {
+      const project = await store.findProjectById(param(req, 'projectId'));
+      if (!project || project.organizationId !== param(req, 'orgId')) return next(forbidden());
+      const updated = await store.updateProject(project.id, req.body);
+      await store.createActivity({ organizationId: project.organizationId, actorId: req.user!.id, entityType: 'project', entityId: project.id, action: 'updated', changes: { name: updated.name, status: updated.status } });
+      ok(res, updated);
+    } catch (e) { next(e); }
+  });
+  r.delete('/:orgId/projects/:projectId', ownerOnly, async (req: AuthedRequest, res, next) => {
+    try {
+      const project = await store.findProjectById(param(req, 'projectId'));
+      if (!project || project.organizationId !== param(req, 'orgId')) return next(forbidden());
+      await store.deleteProject(project.id);
+      await store.createActivity({ organizationId: project.organizationId, actorId: req.user!.id, entityType: 'project', entityId: project.id, action: 'deleted', changes: { name: project.name } });
+      ok(res, { deleted: true, id: project.id });
     } catch (e) { next(e); }
   });
 
   // Milestones (nested under a project — tenant check via the project)
-  r.post('/:orgId/projects/:projectId/milestones', member, validateBody(milestoneSchema), async (req: AuthedRequest, res, next) => {
+  r.post('/:orgId/projects/:projectId/milestones', manage, validateBody(milestoneSchema), async (req: AuthedRequest, res, next) => {
     try {
       const project = await store.findProjectById(param(req, 'projectId'));
       if (!project || project.organizationId !== param(req, 'orgId')) return next(forbidden());
@@ -79,9 +109,15 @@ export function orgRoutes(store: Store): Router {
     } catch (e) { next(e); }
   });
 
-  // Activity / audit for an org
+  // Activity / audit for an org — filterable by actor and entity (Step 2).
   r.get('/:orgId/activity', member, async (req, res, next) => {
-    try { ok(res, await store.listActivity(param(req, 'orgId'), 50)); } catch (e) { next(e); }
+    try {
+      ok(res, await store.listActivity(param(req, 'orgId'), 50, {
+        actorId: req.query.actorId ? String(req.query.actorId) : undefined,
+        entityType: req.query.entityType ? String(req.query.entityType) : undefined,
+        entityId: req.query.entityId ? String(req.query.entityId) : undefined,
+      }));
+    } catch (e) { next(e); }
   });
   return r;
 }

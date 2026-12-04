@@ -1,6 +1,7 @@
-# WorkSphere Database — Step 1
+# WorkSphere Database — Steps 1–2
 
-Schema: `db/migrations/001_init.sql` (PostgreSQL 16). Seed: `db/seed.sql`
+Schema: `db/migrations/001_init.sql` (PostgreSQL 16), plus
+`db/migrations/002_step2.sql` (Step 2). Seed: `db/seed.sql`
 (synthetic data only — fictional people/orgs, no real personal data).
 
 ## Entities
@@ -36,6 +37,11 @@ except for `platform_admin` (future assessment; not enabled in Step 1).
   `tasks(organization_id, status)`, `tasks(assignee_id)`, `tasks(parent_task_id)`
 - `comments(task_id)`, `activity_events(organization_id, created_at)`,
   `activity_events(entity_type, entity_id)`, `invitations(token_hash)`
+- Step 2 (`002_step2.sql`): `refresh_tokens(family_id)` + index
+  `idx_refresh_family` (refresh-token families, for reuse detection);
+  `tasks(project_id, due_date)`, `tasks` title trigram index
+  (`pg_trgm`, used by the ILIKE title search), `projects(organization_id, name)`,
+  `attachments(task_id)`
 
 ## Optimistic locking
 
@@ -48,3 +54,13 @@ See `docs/ARCHITECTURE.md`.
 
 `activity_events` is append-only: the API inserts rows, never updates or
 deletes them. `changes` is JSONB `{ before, after }` for the changed fields.
+
+## Refresh-token families (Step 2)
+
+`refresh_tokens.family_id` groups every token issued from one login/refresh
+chain. Rotating a token revokes the presented token and issues the next one
+in the same family. Presenting an already-revoked token is treated as
+reuse/theft: the whole family is revoked (`revoked_at` set on every row in
+the family) and a `refresh_token_reuse` event is logged. Tokens created
+before Step 2 were backfilled in migration 002 so each became its own
+family — a reuse can only ever revoke that one token, never another user's.
