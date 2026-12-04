@@ -42,6 +42,8 @@ export interface ActivityFilter { actorId?: string; entityType?: string; entityI
 
 /** One interface, two implementations: MemoryStore (no DATABASE_URL) and PostgresStore. */
 export interface Store {
+  /** Which store this instance actually is — /ready reports this, not the global env, so a MemoryStore app still reports 'memory' even when DATABASE_URL is set for another suite in the same CI job. */
+  readonly kind: 'memory' | 'postgres';
   createUser(email: string, passwordHash: string, fullName: string): Promise<User>;
   findUserByEmail(email: string): Promise<User | null>;
   findUserById(id: string): Promise<User | null>;

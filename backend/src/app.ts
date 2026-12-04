@@ -2,7 +2,6 @@ import cors from 'cors';
 import express, { type Express } from 'express';
 import helmet from 'helmet';
 import { config } from './config';
-import { dbMode } from './db/pool';
 import type { Store } from './db/types';
 import { errorHandler } from './errors';
 import { apiRateLimiter, authRateLimiter } from './middleware/rateLimit';
@@ -26,7 +25,7 @@ export function createApp(store: Store, options: AppOptions = {}): Express {
   app.use(accessLog);
 
   app.get('/health', (_req, res) => res.json({ success: true, data: { status: 'ok' } }));
-  app.get('/ready', (_req, res) => res.json({ success: true, data: { status: 'ready', db: dbMode(), uptimeSec: Math.round(process.uptime()) } }));
+  app.get('/ready', (_req, res) => res.json({ success: true, data: { status: 'ready', db: store.kind, uptimeSec: Math.round(process.uptime()) } }));
 
   // Rate limiting (Step 2): stricter on auth (credential guessing), then
   // API-wide. 429s use the standard { success:false, error:{code:'RATE_LIMITED'} } shape.

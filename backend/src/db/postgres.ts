@@ -5,6 +5,7 @@ import type { Activity, ActivityFilter, Attachment, Comment, Invitation, Members
 
 /** Postgres implementation of Store. All queries are parameterised; multi-row writes use transactions. */
 export class PostgresStore implements Store {
+  readonly kind = 'postgres' as const;
   constructor(private pool: Pool) {}
   private toUser(r: Record<string, unknown>): User { return { id: r.id as string, email: r.email as string, passwordHash: r.password_hash as string, fullName: r.full_name as string, createdAt: (r.created_at as Date).toISOString() }; }
   private toOrg(r: Record<string, unknown>): Org { return { id: r.id as string, name: r.name as string, slug: r.slug as string, createdAt: (r.created_at as Date).toISOString() }; }
@@ -198,7 +199,11 @@ export class PostgresStore implements Store {
     return rows.map((r) => ({ id: r.id, organizationId: r.organization_id, actorId: r.actor_id, entityType: r.entity_type, entityId: r.entity_id, action: r.action, changes: r.changes, createdAt: r.created_at.toISOString() }));
   }
   async storeRefreshToken(t: RefreshToken): Promise<void> {
-    await this.pool.query('INSERT INTO refresh_tokens(user_id,token_hash,family_id,expires_at) VALUES($1,$2,$3,to_timestamp($4/1000)) ON CONFLICT (token_hash) DO NOTHING', [t.userId, t.tokenHash, t.familyId, t.expiresAt]);
+    // expiresAt is a JS millisecond epoch. Pass it as an ISO timestamp
+    // instead of to_timestamp($4/1000): in Postgres $4/1000 can be
+    // inferred as integer division, and the millisecond value overflows
+    // a 32-bit integer, so the INSERT failed in CI (register -> 500).
+    await this.pool.query('INSERT INTO refresh_tokens(user_id,token_hash,family_id,expires_at) VALUES($1,$2,$3,$4) ON CONFLICT (token_hash) DO NOTHING', [t.userId, t.tokenHash, t.familyId, new Date(t.expiresAt).toISOString()]);
   }
   async findRefreshToken(tokenHash: string): Promise<RefreshToken | null> {
     const { rows } = await this.pool.query('SELECT * FROM refresh_tokens WHERE token_hash=$1', [tokenHash]);

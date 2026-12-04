@@ -9,6 +9,7 @@ import { sortProjects, sortTasks } from './types';
  * Data is lost on restart and is not shared between processes. Do not use in production.
  */
 export class MemoryStore implements Store {
+  readonly kind = 'memory' as const;
   private users = new Map<string, User>();
   private orgs = new Map<string, Org>();
   private memberships = new Map<string, Membership>();
