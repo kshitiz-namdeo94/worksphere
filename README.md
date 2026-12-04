@@ -1,13 +1,14 @@
 # WorkSphere
 
 Multi-Tenant Project Management & Workflow Automation Platform.
-Step 3 analytics — Assessments 05, 06. The API works in-memory
+Step 4 real-time + job queues — Assessment 07. The API works in-memory
 when no database is configured, with real PostgreSQL migrations and a
 CI job that runs the integration tests against a real postgres:16.
 
-> **Status:** Step 3. Working: Next.js 14.2.35 frontend (including an
+> **Status:** Step 4. Working: Next.js 14.2.35 frontend (including an
 > Analytics section on the project page showing project health, workload
-> by assignee, cycle time, and delivery), Express API (auth
+> by assignee, cycle time, and delivery, plus live task updates over
+> Socket.IO with a Live/Offline indicator), Express API (auth
 > with refresh-token reuse detection, orgs, invitations, projects with
 > update/delete + search/sort, milestones, tasks with optimistic locking,
 > search/filter/sort, subtasks, delete, comments, attachment metadata,
@@ -15,21 +16,32 @@ CI job that runs the integration tests against a real postgres:16.
 > endpoints `GET /organizations/:orgId/analytics/project-health`,
 > `/workload`, `/cycle-time`, `/delivery` proxied from the FastAPI
 > analytics service — 503 `ANALYTICS_UNAVAILABLE` when that service is
-> down), PostgreSQL schema + seed +
+> down), Socket.IO realtime (JWT handshake auth, membership-checked
+> `project:<id>` / `org:<id>` rooms, `task:created` / `task:updated` /
+> `task:deleted` / `comment:added` / `project:updated` broadcasts),
+> BullMQ job queues (`notifications`, `reminders`) with an in-memory
+> fallback when `REDIS_URL` is unset, idempotent notification jobs,
+> retries with exponential backoff and a dead-letter queue, a standalone
+> worker (`npm run worker`), and jobs admin endpoints
+> `GET /organizations/:orgId/jobs` and
+> `POST /organizations/:orgId/jobs/:jobId/retry`, PostgreSQL schema + seed +
 > migration 002 (refresh-token families, search indexes), FastAPI analytics
 > + streaming Python processor (with a `delivery` endpoint and a
 > benchmark), Docker Compose, CI (including a
-> postgres-integration job). Not yet built: real-time (Socket/BullMQ
-> workers beyond a skeleton worker), third-party email/storage/payment
-> integrations, production deployment. Those are later assessments — they
-> are omitted, not mocked.
+> postgres-integration job). Not yet built: email delivery for
+> notifications (Assessment 08 — jobs only store in-app notification
+> records), third-party storage/payment integrations, production
+> deployment. Those are later assessments — they are omitted, not mocked.
 
 ## Architecture summary
 
 Browser → Next.js (frontend, port 3000) → Express API (backend, port 4000)
 → PostgreSQL (system of record, port 5432). FastAPI analytics (port 8000)
 is a separate service for project-health / workload / cycle-time analytics
-and streaming CSV processing. Redis (6379) is for cache/jobs. See
+and streaming CSV processing. Redis (6379) backs the BullMQ job queues
+(`notifications`, `reminders`); without `REDIS_URL` the API uses an
+in-memory queue instead. The API also runs a Socket.IO server on port
+4000 (same origin as the REST API) for live updates. See
 `docs/ARCHITECTURE.md` and `docs/DATABASE.md`.
 
 Tenant rule: every tenant-owned row carries `organization_id NOT NULL`.
@@ -71,6 +83,10 @@ SERVICE_API_KEY=dev-service-key uvicorn app.main:app --reload --port 8000
 # Terminal 3 — Frontend (port 3000)
 cd frontend && npm install
 NEXT_PUBLIC_API_URL=http://localhost:4000/api/v1 npm run dev
+
+# Optional — standalone worker (only does work when REDIS_URL is set;
+# without it the worker exits and the API processes jobs in-process)
+# cd backend && REDIS_URL=redis://localhost:6379 npm run worker
 ```
 
 Seed user for the in-memory demo (created on first register):
@@ -92,10 +108,42 @@ Migrations in `db/migrations/` run on first `db` initialisation.
 Seed (synthetic data only): `docker compose exec db psql -U worksphere -d worksphere -f /docker-entrypoint-initdb.d/../seed.sql`
 or locally: `psql "$DATABASE_URL" -f db/seed.sql`
 
+## Real-time & background jobs (Step 4)
+
+**Live updates (Socket.IO).** The API runs a Socket.IO server on the
+same origin as the REST API (port 4000). Clients connect with the JWT
+access token in the handshake (`auth: { token }`), then join rooms
+with `join-project { projectId }` or `join-org { orgId }` — membership
+is checked first, non-members never join. The server broadcasts
+`task:created`, `task:updated`, `task:deleted`, `comment:added`, and
+`project:updated` to the `project:<projectId>` room, each carrying
+`{ organizationId, projectId, taskId?, actorId, version?, at }`. The
+project page shows a Live/Offline indicator and refreshes its task
+list on task events; if the socket is unreachable the page keeps
+working via normal fetching. Single-process only (in-memory adapter)
+for now — a multi-process deployment needs the Redis adapter.
+
+**Job queues (BullMQ, with an in-memory fallback).** Two queues,
+`notifications` and `reminders`. With `REDIS_URL` set they are real
+BullMQ queues (3 attempts, exponential backoff, a `dead_letter`
+queue); without it the API uses an in-memory queue with the same
+dedup/retry semantics — dev-only, jobs are lost on restart. Every job
+has a stable idempotency key
+(`notif:task:<taskId>:v<version>:<event>:<recipientId>`,
+`reminder:task:<taskId>`), so a retried or re-enqueued event never
+creates a duplicate notification. Handlers store one in-app
+notification record per job in the `notifications` table — no email is
+sent (Assessment 08). Run the standalone worker with
+`REDIS_URL=redis://localhost:6379 npm run worker` (from `backend/`);
+the API process also runs workers when `REDIS_URL` is set, so jobs are
+processed even without it. Queue status and manual retries:
+`GET /organizations/:orgId/jobs` (org_owner / project_manager) and
+`POST /organizations/:orgId/jobs/:jobId/retry` (org_owner only).
+
 ## Tests
 
 ```bash
-cd backend && npm test            # Jest + Supertest (23 passed, 4 skipped locally)
+cd backend && npm test            # Jest + Supertest (39 passed, 4 skipped locally)
 cd analytics && python3 -m pytest -q
 cd analytics && python -m app.processing <input.csv> <output.json>   # streaming CSV -> JSON report
 cd analytics && python -m app.benchmark    # benchmark the streaming processor
@@ -103,7 +151,9 @@ cd frontend && npx tsc --noEmit   # typecheck (Next build: npm run build)
 ```
 
 Analytics test counts and benchmark numbers: see
-`docs/evidence/step-03-analytics.md`.
+`docs/evidence/step-03-analytics.md`. Real-time and job-queue details
+(rooms/events, queue design, idempotency, worker behaviour): see
+`docs/evidence/step-04-realtime-jobs.md`.
 
 The 4 skipped backend tests are the Postgres integration suite
 (`backend/tests/postgres.test.ts`): they run only when `DATABASE_URL` is
@@ -128,7 +178,8 @@ network, and verify a backup restore before going live.
 
 ## API docs
 
-- OpenAPI spec (Step 3, v0.3.0): `openapi/openapi.yaml`
+- OpenAPI spec (Step 4, v0.4.0): `openapi/openapi.yaml`
 - Evidence reports: `docs/evidence/step-01-foundation.md`,
-  `docs/evidence/step-02-full-api.md`, `docs/evidence/step-03-analytics.md`
+  `docs/evidence/step-02-full-api.md`, `docs/evidence/step-03-analytics.md`,
+  `docs/evidence/step-04-realtime-jobs.md`
 - FastAPI docs (when running): http://localhost:8000/docs

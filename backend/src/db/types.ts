@@ -26,6 +26,17 @@ export interface Attachment {
   contentType?: string | null; sizeBytes?: number | null; uploadedBy?: string | null; createdAt: string;
 }
 export interface Activity { id: string; organizationId: string; actorId?: string | null; entityType: string; entityId: string; action: string; changes?: unknown; createdAt: string; }
+/** In-app notification (Assessment 07). Stored in the `notifications` table: type + payload JSONB. */
+export interface Notification {
+  id: string; organizationId: string; userId: string; type: string;
+  title: string; body?: string; entityType?: string; entityId?: string;
+  /** Stable key that dedups retries/redeliveries of the same event. */
+  idempotencyKey?: string; readAt?: string | null; createdAt: string;
+}
+export interface NewNotification {
+  organizationId: string; userId: string; type: string; title: string;
+  body?: string; entityType?: string; entityId?: string; idempotencyKey?: string; event?: string;
+}
 /** A refresh token belongs to one family: all tokens issued from one login/refresh chain. */
 export interface RefreshToken { userId: string; tokenHash: string; familyId: string; expiresAt: number; revoked: boolean; }
 
@@ -76,6 +87,9 @@ export interface Store {
   deleteAttachment(id: string): Promise<void>;
   createActivity(a: Omit<Activity, 'id' | 'createdAt'>): Promise<Activity>;
   listActivity(organizationId: string, limit?: number, filter?: ActivityFilter): Promise<Activity[]>;
+  /** Stores a notification; when idempotencyKey matches an existing row for the same user, returns that row instead of creating a duplicate. */
+  storeNotification(n: NewNotification): Promise<Notification>;
+  listNotificationsForUser(userId: string, limit?: number): Promise<Notification[]>;
   storeRefreshToken(t: RefreshToken): Promise<void>;
   findRefreshToken(tokenHash: string): Promise<RefreshToken | null>;
   revokeRefreshToken(tokenHash: string): Promise<void>;

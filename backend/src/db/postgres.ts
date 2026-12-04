@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
 import { ApiError } from '../errors';
-import type { Activity, ActivityFilter, Attachment, Comment, Invitation, Membership, Milestone, Org, Project, ProjectFilter, RefreshToken, Role, Store, Task, TaskFilter, User } from './types';
+import type { Activity, ActivityFilter, Attachment, Comment, Invitation, Membership, Milestone, NewNotification, Notification, Org, Project, ProjectFilter, RefreshToken, Role, Store, Task, TaskFilter, User } from './types';
 
 /** Postgres implementation of Store. All queries are parameterised; multi-row writes use transactions. */
 export class PostgresStore implements Store {
@@ -197,6 +197,43 @@ export class PostgresStore implements Store {
     sql += ` ORDER BY created_at DESC LIMIT $${params.length}`;
     const { rows } = await this.pool.query(sql, params);
     return rows.map((r) => ({ id: r.id, organizationId: r.organization_id, actorId: r.actor_id, entityType: r.entity_type, entityId: r.entity_id, action: r.action, changes: r.changes, createdAt: r.created_at.toISOString() }));
+  }
+  private toNotification(r: Record<string, unknown>): Notification {
+    const p = (r.payload ?? {}) as Record<string, unknown>;
+    return {
+      id: r.id as string, organizationId: r.organization_id as string, userId: r.user_id as string,
+      type: r.type as string, title: (p.title as string) ?? '', body: p.body as string | undefined,
+      entityType: p.entityType as string | undefined, entityId: p.entityId as string | undefined,
+      idempotencyKey: p.idempotencyKey as string | undefined,
+      readAt: r.read_at ? (r.read_at as Date).toISOString() : null,
+      createdAt: (r.created_at as Date).toISOString(),
+    };
+  }
+  async storeNotification(n: NewNotification): Promise<Notification> {
+    // No unique constraint exists on payload->>'idempotencyKey', so check
+    // first and return the existing row instead of creating a duplicate.
+    if (n.idempotencyKey) {
+      const { rows } = await this.pool.query(
+        "SELECT * FROM notifications WHERE user_id=$1 AND payload->>'idempotencyKey'=$2 LIMIT 1",
+        [n.userId, n.idempotencyKey],
+      );
+      if (rows[0]) return this.toNotification(rows[0]);
+    }
+    const payload = {
+      title: n.title, body: n.body ?? null, entityType: n.entityType ?? null,
+      entityId: n.entityId ?? null, idempotencyKey: n.idempotencyKey ?? null, event: n.event ?? null,
+    };
+    const { rows } = await this.pool.query(
+      'INSERT INTO notifications(organization_id,user_id,type,payload) VALUES($1,$2,$3,$4) RETURNING *',
+      [n.organizationId, n.userId, n.type, JSON.stringify(payload)],
+    );
+    return this.toNotification(rows[0]);
+  }
+  async listNotificationsForUser(userId: string, limit = 50): Promise<Notification[]> {
+    const { rows } = await this.pool.query(
+      'SELECT * FROM notifications WHERE user_id=$1 ORDER BY created_at DESC LIMIT $2', [userId, limit],
+    );
+    return rows.map((r) => this.toNotification(r));
   }
   async storeRefreshToken(t: RefreshToken): Promise<void> {
     // expiresAt is a JS millisecond epoch. Pass it as an ISO timestamp

@@ -1,4 +1,4 @@
-# WorkSphere Architecture — Step 1
+# WorkSphere Architecture — Step 4
 
 ## Services and boundaries
 
@@ -8,8 +8,8 @@
 | Express API (`backend/`, :4000) | Organisations, users, memberships, invitations, projects, milestones, tasks, comments, attachments metadata, activity/audit, auth (JWT + refresh rotation + revocation), tenant checks | Analytics computation, heavy CSV processing |
 | FastAPI analytics (`analytics/`, :8000) | Project health, workload, cycle-time analytics; streaming CSV processing (Assessment 05/06) | Authoritative business data — it receives task data as input and returns computed metrics only |
 | PostgreSQL 16 (`db`) | System of record — all entities in `db/migrations/001_init.sql` | Cache, jobs |
-| Redis 7 (`redis`) | Cache and BullMQ job queue (Step 1: worker skeleton in `backend/src/worker.ts`) | Authoritative data |
-| Worker (`worker` service) | Background jobs: notifications, reminders, analytics refresh | HTTP requests |
+| Redis 7 (`redis`) | BullMQ job queues (`notifications`, `reminders`) and the `dead_letter` queue | Authoritative data |
+| Worker (`worker` service) | Background jobs: notification and reminder handlers, storing in-app notification records (`npm run worker`; exits cleanly without `REDIS_URL`) | HTTP requests, email (Assessment 08) |
 
 ## Data flow — one user journey
 
@@ -50,9 +50,57 @@ edit the same task at once. The activity log preserves both attempts.
 - **JWT access (15 min) + rotating refresh tokens:** short-lived access
   limits damage from a leaked token; rotation + revocation list lets
   logout actually work. Refresh tokens are stored hashed, never plaintext.
-- **No real-time yet:** Socket/BullMQ live updates are Assessment 07.
-  Step 1 has a worker skeleton only; notifications are recorded in the
-  `notifications` table, not sent.
+- **No real-time gap any more:** Socket.IO live updates and BullMQ
+  workers are Assessment 07 (Step 4). Notifications are recorded in
+  the `notifications` table and stored by job handlers, not sent —
+  email delivery is Assessment 08.
+
+## Real-time (Step 4)
+
+One Socket.IO server shares the HTTP server with the REST API
+(`backend/src/realtime.ts`, attached in `index.ts`), so there is no
+second port. Clients authenticate with the same JWT access token as
+the REST API, in the handshake `auth: { token }`. After connecting
+they join `org:<orgId>` / `project:<projectId>` rooms via `join-org` /
+`join-project`, each guarded by a membership check — non-members get a
+`join-error` and never join. REST routes emit best-effort through the
+module-level emitter (`getRealtime()`; a no-op when no socket server
+is attached, and overridable in tests): `task:created`,
+`task:updated`, `task:deleted`, `comment:added`, `project:updated`,
+each carrying `{ organizationId, projectId, taskId?, actorId,
+version?, at }`. The project page (`socket.io-client`) joins its
+project room, re-fetches the task list on task events, and shows a
+Live/Connecting/Offline indicator; the socket is best-effort, so the
+page keeps working via normal fetching when realtime is unreachable.
+Single-process only: the default in-memory adapter means events reach
+only sockets on the same process — a multi-process deployment needs
+the Redis adapter (`@socket.io/redis-adapter`).
+
+## Background jobs (Step 4)
+
+Two queues, `notifications` and `reminders`
+(`backend/src/jobs/queues.ts`), behind one `JobQueue` interface with
+two implementations picked by `createJobQueue(store)`: `BullMQQueue`
+when `REDIS_URL` is set (real Redis queues, 3 attempts, exponential
+backoff, a `dead_letter` queue, workers with concurrency 5 created by
+the queue itself) and `InMemoryQueue` otherwise (same dedup/retry
+semantics in-process, dev/test only — jobs are lost on restart and
+never shared between processes). Handlers (`jobs/handlers.ts`) store
+one in-app notification record per job in the `notifications` table;
+no email is sent. Every job carries a deterministic idempotency key
+(`notif:task:<taskId>:v<version>:<event>:<recipientId>`,
+`reminder:task:<taskId>`) used as the BullMQ job id and stored on the
+notification row, and both the handler and `storeNotification` check
+it before writing, so a retried or re-enqueued event never creates a
+duplicate notification. Enqueueing is fire-and-forget from the routes
+— a queue failure is logged, never fails the request. The standalone
+worker (`backend/src/worker.ts`, `npm run worker`) runs the same queue
+and handlers; the API process also runs BullMQ workers when
+`REDIS_URL` is set, so jobs are processed even without it. Queue
+status and manual retries: `GET /organizations/:orgId/jobs` and
+`POST /organizations/:orgId/jobs/:jobId/retry` (`routes/jobs.ts`).
+Full detail, including restart behaviour and limits, is in
+`docs/evidence/step-04-realtime-jobs.md`.
 
 ## Request IDs, logging, health
 

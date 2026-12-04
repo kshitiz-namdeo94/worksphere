@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { ApiError } from '../errors';
-import type { Activity, ActivityFilter, Attachment, Comment, Invitation, Membership, Milestone, Org, Project, ProjectFilter, RefreshToken, Role, Store, Task, TaskFilter, User } from './types';
+import type { Activity, ActivityFilter, Attachment, Comment, Invitation, Membership, Milestone, NewNotification, Notification, Org, Project, ProjectFilter, RefreshToken, Role, Store, Task, TaskFilter, User } from './types';
 import { sortProjects, sortTasks } from './types';
 
 /**
@@ -20,6 +20,7 @@ export class MemoryStore implements Store {
   private comments = new Map<string, Comment>();
   private attachments = new Map<string, Attachment>();
   private activities: Activity[] = [];
+  private notifications: Notification[] = [];
   private refreshTokens = new Map<string, RefreshToken>();
   private now(): string { return new Date().toISOString(); }
 
@@ -183,6 +184,25 @@ export class MemoryStore implements Store {
     if (filter?.entityType) rows = rows.filter((a) => a.entityType === filter.entityType);
     if (filter?.entityId) rows = rows.filter((a) => a.entityId === filter.entityId);
     return rows.slice(-limit).reverse();
+  }
+  async storeNotification(n: NewNotification): Promise<Notification> {
+    if (n.idempotencyKey) {
+      const existing = this.notifications.find((x) => x.userId === n.userId && x.idempotencyKey === n.idempotencyKey);
+      if (existing) return existing;
+    }
+    const row: Notification = {
+      id: randomUUID(), organizationId: n.organizationId, userId: n.userId, type: n.type,
+      title: n.title, body: n.body, entityType: n.entityType, entityId: n.entityId,
+      idempotencyKey: n.idempotencyKey, readAt: null, createdAt: this.now(),
+    };
+    this.notifications.push(row);
+    return row;
+  }
+  async listNotificationsForUser(userId: string, limit = 50): Promise<Notification[]> {
+    return this.notifications
+      .filter((n) => n.userId === userId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, limit);
   }
   async storeRefreshToken(t: RefreshToken): Promise<void> { this.refreshTokens.set(t.tokenHash, t); }
   async findRefreshToken(tokenHash: string): Promise<RefreshToken | null> { return this.refreshTokens.get(tokenHash) ?? null; }

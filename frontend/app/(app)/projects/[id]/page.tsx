@@ -1,8 +1,19 @@
 'use client';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useParams } from 'next/navigation';
-import { ApiError, apiFetch, type Attachment, type CycleTime, type Delivery, type Project, type ProjectHealth, type Task, type Workload } from '../../../../lib/api';
+import { io, type Socket } from 'socket.io-client';
+import { ApiError, API_ORIGIN, apiFetch, type Attachment, type CycleTime, type Delivery, type Project, type ProjectHealth, type Task, type Workload } from '../../../../lib/api';
 import TaskCard from '../../../../components/TaskCard';
+
+/** Payload broadcast by the API over Socket.IO (see openapi.yaml realtime section). */
+interface RealtimePayload {
+  organizationId: string;
+  projectId: string;
+  taskId?: string;
+  actorId: string;
+  version?: number;
+  at: string;
+}
 
 const ATTACHMENT_TYPES = [
   'image/png', 'image/jpeg', 'image/webp',
@@ -33,6 +44,9 @@ export default function ProjectDetailPage() {
   const [analytics, setAnalytics] = useState<{ health: ProjectHealth; workload: Workload; cycleTime: CycleTime; delivery: Delivery } | null>(null);
   const [analyticsLoading, setAnalyticsLoading] = useState(false);
   const [analyticsError, setAnalyticsError] = useState('');
+  // Live updates (Step 4): Socket.IO connection state + transient notice.
+  const [liveStatus, setLiveStatus] = useState<'connecting' | 'live' | 'offline'>('connecting');
+  const [liveNotice, setLiveNotice] = useState('');
 
   const loadTasks = useCallback(async () => {
     if (!params.id) return;
@@ -112,13 +126,89 @@ export default function ProjectDetailPage() {
     setAttachments((prev) => prev.filter((a) => a.id !== attachmentId));
   }
 
+  // Refs so the socket handlers below always call the latest loaders
+  // without re-creating the socket connection on every render.
+  const loadTasksRef = useRef(loadTasks);
+  loadTasksRef.current = loadTasks;
+  const selectedIdRef = useRef(selectedId);
+  selectedIdRef.current = selectedId;
+  const loadSelectedRef = useRef(loadSelected);
+  loadSelectedRef.current = loadSelected;
+
+  // Live updates (Step 4): join the project room and refresh on task events.
+  // Best-effort only — if the realtime server is unreachable the page keeps
+  // working exactly as before via normal fetching. Reconnects use the
+  // socket.io-client defaults; only the indicator reflects the state.
+  useEffect(() => {
+    if (!project) return;
+    const token = typeof window !== 'undefined' ? localStorage.getItem('ws-access-token') : null;
+    if (!token) { setLiveStatus('offline'); return; }
+    let socket: Socket;
+    let noticeTimer: ReturnType<typeof setTimeout> | null = null;
+    const showNotice = (message: string) => {
+      setLiveNotice(message);
+      if (noticeTimer) clearTimeout(noticeTimer);
+      noticeTimer = setTimeout(() => setLiveNotice(''), 4000);
+    };
+    try {
+      socket = io(API_ORIGIN, { auth: { token } });
+    } catch {
+      setLiveStatus('offline');
+      return;
+    }
+    socket.on('connect', () => {
+      setLiveStatus('live');
+      socket.emit('join-project', { projectId: params.id });
+    });
+    socket.on('disconnect', () => setLiveStatus('offline'));
+    socket.on('connect_error', () => setLiveStatus('offline'));
+    const onTaskEvent = (label: string) => (payload: RealtimePayload) => {
+      if (payload.projectId && payload.projectId !== params.id) return;
+      showNotice(`${label} — refreshing…`);
+      loadTasksRef.current().catch(() => { /* the page already shows its own error state */ });
+      if (label === 'Task deleted' && payload.taskId && payload.taskId === selectedIdRef.current) {
+        setSelectedId(''); setSelected(null); setAttachments([]);
+      }
+    };
+    socket.on('task:created', onTaskEvent('Task created'));
+    socket.on('task:updated', onTaskEvent('Task updated'));
+    socket.on('task:deleted', onTaskEvent('Task deleted'));
+    socket.on('comment:added', (payload: RealtimePayload) => {
+      if (payload.taskId && payload.taskId === selectedIdRef.current) {
+        showNotice('New comment — refreshing…');
+        loadSelectedRef.current(payload.taskId).catch(() => undefined);
+      }
+    });
+    socket.on('project:updated', (payload: RealtimePayload) => {
+      if (payload.projectId && payload.projectId !== params.id) return;
+      showNotice('Project updated — refreshing…');
+      apiFetch<Project>(`/projects/${params.id}`).then(setProject).catch(() => undefined);
+    });
+    return () => {
+      if (noticeTimer) clearTimeout(noticeTimer);
+      socket.disconnect();
+    };
+    // Only the project identity (org) matters here: re-fetching the project
+    // after a project:updated event must not tear the socket down.
+  }, [project?.organizationId, params.id]);
+
   if (loading) return <p>Loading…</p>;
   if (error) return <p role="alert" className="text-red-600">{error}</p>;
   if (!project) return <p>Project not found.</p>;
   return (
     <div>
-      <h1 className="text-2xl font-bold">{project.name}</h1>
+      <div className="flex items-center gap-3">
+        <h1 className="text-2xl font-bold">{project.name}</h1>
+        <span
+          title={liveStatus === 'live' ? 'Connected — task changes appear automatically' : liveStatus === 'connecting' ? 'Connecting to live updates…' : 'Live updates unavailable — this page still refreshes normally'}
+          className="inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-xs text-slate-600"
+        >
+          <span className={`h-2 w-2 rounded-full ${liveStatus === 'live' ? 'bg-green-500' : liveStatus === 'connecting' ? 'bg-amber-500' : 'bg-slate-400'}`} />
+          {liveStatus === 'live' ? 'Live' : liveStatus === 'connecting' ? 'Connecting…' : 'Offline'}
+        </span>
+      </div>
       <p className="mt-1 text-slate-600">{project.description ?? ''}</p>
+      {liveNotice ? <p role="status" className="mt-2 text-sm text-slate-600">{liveNotice}</p> : null}
       <form onSubmit={createTask} className="mt-6 flex gap-2">
         <input aria-label="New task title" placeholder="New task title" value={title} onChange={(e) => setTitle(e.target.value)} required className="flex-1 rounded border px-3 py-2" />
         <button className="rounded bg-slate-900 px-4 py-2 text-white">Add task</button>

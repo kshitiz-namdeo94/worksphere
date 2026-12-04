@@ -8,9 +8,12 @@ import { apiRateLimiter, authRateLimiter } from './middleware/rateLimit';
 import { accessLog, requestId } from './middleware/requestId';
 import { authRoutes } from './routes/auth';
 import { analyticsRoutes } from './routes/analytics';
+import { jobRoutes } from './routes/jobs';
 import { orgRoutes } from './routes/organizations';
 import { projectRoutes } from './routes/projects';
 import { createAnalyticsClient, type AnalyticsClient } from './services/analytics';
+import { setRealtime, type RealtimeEmitter } from './realtime';
+import { createJobQueue, type JobQueue } from './jobs/queues';
 
 export interface AppOptions {
   /** Override the rate limits (tests use small limits to trigger 429 quickly). */
@@ -18,10 +21,15 @@ export interface AppOptions {
   apiRateLimit?: { max: number; windowMs: number };
   /** Override the analytics client (tests pass a fake); defaults to the real FastAPI client. */
   analyticsClient?: AnalyticsClient;
+  /** Override the realtime emitter (tests pass a fake/recording emitter); defaults to NoopRealtime. */
+  realtime?: RealtimeEmitter;
+  /** Override the job queue (tests pass one with controlled handlers). Defaults to createJobQueue(store): BullMQ when REDIS_URL is set, in-memory otherwise. */
+  jobQueue?: JobQueue;
 }
 
 export function createApp(store: Store, options: AppOptions = {}): Express {
   const app = express();
+  if (options.realtime) setRealtime(options.realtime);
   app.use(helmet());
   app.use(cors());
   app.use(express.json({ limit: '1mb' }));
@@ -45,7 +53,11 @@ export function createApp(store: Store, options: AppOptions = {}): Express {
   // Analytics lives under the same /organizations prefix; orgRoutes has no
   // /:orgId/analytics/* route, so requests fall through to this router.
   app.use('/api/v1/organizations', apiLimit, analyticsRoutes(store, options.analyticsClient ?? createAnalyticsClient()));
-  app.use('/api/v1', apiLimit, projectRoutes(store));
+  // One queue instance for the whole app: the routes below enqueue into it
+  // and the jobs admin routes read/retry from the same instance.
+  const jobQueue = options.jobQueue ?? createJobQueue(store);
+  app.use('/api/v1/organizations', apiLimit, jobRoutes(store, jobQueue));
+  app.use('/api/v1', apiLimit, projectRoutes(store, jobQueue));
 
   app.use((_req, res) => res.status(404).json({ success: false, error: { code: 'NOT_FOUND', message: 'Route not found' } }));
   app.use(errorHandler);

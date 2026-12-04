@@ -1,13 +1,29 @@
 openapi: 3.0.3
 info:
   title: WorkSphere API
-  version: 0.3.0
-  description: Multi-tenant project management API (Step 3). All routes are under /api/v1.
+  version: 0.4.0
+  description: |
+    Multi-tenant project management API (Step 4). All routes are under /api/v1.
+
+    Realtime (Socket.IO, not REST): the API also runs a Socket.IO server on
+    the same origin as the REST API (http://localhost:4000). Connect with the
+    JWT access token in the handshake (`auth: { token }`); a missing or
+    invalid token fails the handshake. After connecting, join rooms with
+    `join-project { projectId }` or `join-org { orgId }` — membership is
+    checked against the project's organisation (non-members get a
+    `join-error` event and never join the room). The server broadcasts
+    `task:created`, `task:updated`, `task:deleted`, `comment:added` to the
+    `project:<projectId>` room and `project:updated` to the same room; every
+    event carries a `RealtimePayload` (`organizationId`, `projectId`,
+    `taskId` when it is about a task, `actorId`, `version` when it is about
+    a task update, `at` ISO timestamp). The server is single-process with
+    the default in-memory adapter, so events only reach sockets connected
+    to the same process. See `docs/evidence/step-04-realtime-jobs.md`.
 servers:
   - url: http://localhost:4000/api/v1
   - url: http://localhost:8000/api/v1
     description: FastAPI analytics service — only the /analytics/delivery endpoint below is served here.
-tags: [Auth, Organizations, Projects, Tasks, Attachments, Analytics]
+tags: [Auth, Organizations, Projects, Tasks, Attachments, Analytics, Jobs]
 components:
   securitySchemes:
     bearerAuth: { type: http, scheme: bearer, bearerFormat: JWT }
@@ -118,6 +134,49 @@ components:
         due_date: { type: string, format: date, nullable: true }
         created_at: { type: string, format: date, nullable: true }
         completed_at: { type: string, format: date, nullable: true }
+    QueueCounts:
+      type: object
+      description: Job counts for one queue (waiting/active/completed/failed/delayed).
+      properties:
+        waiting: { type: integer, example: 2 }
+        active: { type: integer, example: 0 }
+        completed: { type: integer, example: 15 }
+        failed: { type: integer, example: 1 }
+        delayed: { type: integer, example: 0 }
+    FailedJob:
+      type: object
+      description: A job that exhausted its attempts and is waiting for a manual retry (or dead-lettered).
+      properties:
+        id: { type: string, description: 'BullMQ job id, or the idempotency key for the in-memory queue' }
+        name: { type: string, example: notification, description: 'Job name: notification or reminder' }
+        attemptsMade: { type: integer, example: 3 }
+        failedReason: { type: string, example: 'No handler registered for job "notification"' }
+        state: { type: string, example: failed }
+    JobsOverview:
+      type: object
+      description: Queue counts plus failed jobs for the notifications and reminders queues.
+      properties:
+        queues:
+          type: object
+          properties:
+            notifications: { $ref: '#/components/schemas/QueueCounts' }
+            reminders: { $ref: '#/components/schemas/QueueCounts' }
+        failed:
+          type: object
+          properties:
+            notifications: { type: array, items: { $ref: '#/components/schemas/FailedJob' } }
+            reminders: { type: array, items: { $ref: '#/components/schemas/FailedJob' } }
+    RealtimePayload:
+      type: object
+      description: Payload of every Socket.IO broadcast event (see the realtime note in info.description).
+      required: [organizationId, projectId, actorId, at]
+      properties:
+        organizationId: { type: string, format: uuid }
+        projectId: { type: string, format: uuid }
+        taskId: { type: string, format: uuid, description: Present when the event is about a task }
+        actorId: { type: string, format: uuid, description: User who made the change }
+        version: { type: integer, example: 3, description: Task version after the change (task events only) }
+        at: { type: string, format: date-time, description: ISO timestamp of the change }
 paths:
   /auth/register:
     post:
@@ -477,6 +536,45 @@ paths:
         '404': { description: Organisation not found }
         '429': { description: Rate limited, content: { application/json: { schema: { $ref: '#/components/schemas/RateLimited' } } } }
         '503': { description: 'Analytics service unavailable (ANALYTICS_UNAVAILABLE)', content: { application/json: { schema: { $ref: '#/components/schemas/ApiError' } } } }
+  /organizations/{orgId}/jobs:
+    get:
+      tags: [Jobs]
+      security: [{ bearerAuth: [] }]
+      summary: Job queue overview for an organisation
+      description: 'Queue counts plus failed jobs for the notifications and reminders queues. Roles: platform_admin, org_owner, project_manager. A member with another role gets 403; a non-member gets 403 and a missing organisation 404.'
+      parameters: [{ name: orgId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200': { description: Queue counts and failed jobs, content: { application/json: { schema: { type: object, properties: { success: { type: boolean }, data: { $ref: '#/components/schemas/JobsOverview' } } } } } }
+        '401': { description: Invalid or expired access token }
+        '403': { description: Not a member of this organisation, or role may not view job queues }
+        '404': { description: Organisation not found }
+        '429': { description: Rate limited, content: { application/json: { schema: { $ref: '#/components/schemas/RateLimited' } } } }
+        '500': { description: 'Queue failure (for example Redis unreachable when BullMQ is in use)', content: { application/json: { schema: { $ref: '#/components/schemas/ApiError' } } } }
+  /organizations/{orgId}/jobs/{jobId}/retry:
+    post:
+      tags: [Jobs]
+      security: [{ bearerAuth: [] }]
+      summary: Retry a failed job
+      description: 'Re-queues a failed job. Roles: platform_admin, org_owner only. The queue is chosen from the request body (queue: notifications or reminders, default notifications). A job that is not failed (or does not exist in that queue) returns 404.'
+      parameters:
+        - { name: orgId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: jobId, in: path, required: true, schema: { type: string, description: 'BullMQ job id, or the idempotency key for the in-memory queue' } }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                queue: { type: string, enum: [notifications, reminders], default: notifications }
+      responses:
+        '200': { description: 'Returns { retried: true, jobId, queue }', content: { application/json: { schema: { type: object, properties: { success: { type: boolean }, data: { type: object, properties: { retried: { type: boolean }, jobId: { type: string }, queue: { type: string } } } } } } } }
+        '400': { description: 'Unknown queue name', content: { application/json: { schema: { $ref: '#/components/schemas/ApiError' } } } }
+        '401': { description: Invalid or expired access token }
+        '403': { description: Not a member of this organisation, or role may not retry jobs (org_owner only) }
+        '404': { description: Organisation not found, or job not found / not failed }
+        '429': { description: Rate limited, content: { application/json: { schema: { $ref: '#/components/schemas/RateLimited' } } } }
+        '500': { description: 'Queue failure (for example Redis unreachable when BullMQ is in use)', content: { application/json: { schema: { $ref: '#/components/schemas/ApiError' } } } }
   /analytics/delivery:
     post:
       tags: [Analytics]

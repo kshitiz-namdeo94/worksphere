@@ -4,6 +4,9 @@ export class ApiError extends Error {
   constructor(public status: number, message: string) { super(message); }
 }
 
+/** Origin of the API server (API_URL without the /api/v1 suffix) — the Socket.IO server lives here. */
+export const API_ORIGIN = API_URL.replace(/\/api\/v1\/?$/, '');
+
 /** Fetch wrapper: adds the access token and a request ID; throws ApiError with the server message. */
 export async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
   const token = typeof window !== 'undefined' ? localStorage.getItem('ws-access-token') : null;

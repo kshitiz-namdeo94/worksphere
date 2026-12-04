@@ -6,6 +6,12 @@ import { MANAGE_ROLES, OWNER_ROLES, requireOrgMember, requireOrgRole } from '../
 import { param, parsePagination, validateBody } from '../middleware/validate';
 import { invitationSchema, milestoneSchema, orgSchema, projectSchema, projectUpdateSchema } from '../validation/schemas';
 import { paginate, type ProjectFilter, type Store } from '../db/types';
+import { getRealtime, type RealtimePayload } from '../realtime';
+
+/** Best-effort realtime emit — a failed emit must never break the HTTP response. */
+function emitToProject(projectId: string, event: string, payload: RealtimePayload): void {
+  try { getRealtime().emitToProject(projectId, event, payload); } catch { /* best-effort */ }
+}
 
 /** Organisations, invitations, projects, milestones — all tenant-checked.
  *  Role rules (Assessment 04): auditor is read-only; invitations, project
@@ -79,6 +85,7 @@ export function orgRoutes(store: Store): Router {
       if (!project || project.organizationId !== param(req, 'orgId')) return next(forbidden());
       const updated = await store.updateProject(project.id, req.body);
       await store.createActivity({ organizationId: project.organizationId, actorId: req.user!.id, entityType: 'project', entityId: project.id, action: 'updated', changes: { name: updated.name, status: updated.status } });
+      emitToProject(project.id, 'project:updated', { organizationId: project.organizationId, projectId: project.id, actorId: req.user!.id, at: new Date().toISOString() });
       ok(res, updated);
     } catch (e) { next(e); }
   });
