@@ -1,32 +1,120 @@
 openapi: 3.0.3
 info:
   title: WorkSphere API
-  version: 0.5.0
+  version: 0.6.0
   description: |
-    Multi-tenant project management API (Step 5, Assessment 08 — third-party
-    integrations). All routes are under /api/v1.
+    Multi-tenant project management API (Step 9, Assessment 13 — API
+    documentation). All REST routes are under /api/v1, except the
+    top-level /health, /ready, /api-docs and /openapi.yaml endpoints
+    documented at the end of this file.
 
-    Integrations — every integration has two modes, and the API is honest
-    about which one is active; nothing is ever faked:
+    ## Versioning
+    The API is versioned in the URL: every route lives under /api/v1.
+    This document is version 0.6.0 of that API. Breaking changes get a
+    new /api/v2 prefix; additive changes (new fields, new endpoints)
+    are released under the same version. The spec version is in
+    `info.version`; the running API does not expose a version endpoint.
+
+    ## Authentication
+    Register or log in to get an access token (JWT, 15 minutes) and a
+    refresh token (7 days, one token family per login). Send the access
+    token as `Authorization: Bearer <token>` on every authenticated
+    route. When it expires, POST /auth/refresh with the refresh token
+    to rotate the pair — the old refresh token is revoked, and
+    presenting an already-revoked token is treated as reuse and
+    revokes the whole family (401). POST /auth/logout revokes a
+    refresh token. Tokens are never returned again after issue: store
+    the refresh token securely (httpOnly cookie or secure storage).
+
+    ## Tenancy and roles
+    Every request is checked against the organisation it touches.
+    A caller who is not a member gets 403 FORBIDDEN; a resource that
+    belongs to another tenant is answered 404 NOT_FOUND (tasks,
+    attachments) or 403 (projects, organisations) so its existence
+    is never leaked — see the individual endpoints. Roles, strongest
+    first: platform_admin, org_owner, project_manager, member,
+    auditor. Auditor is read-only everywhere; mutations need at
+    least member; inviting, creating projects/milestones and viewing
+    job queues need org_owner or project_manager; deleting a project,
+    webhooks and billing need org_owner. See docs/ARCHITECTURE.md.
+
+    ## Response envelope
+    Success: `{ "success": true, "data": <payload> }`, plus
+    `"pagination": { "page", "limit", "total", "totalPages" }` on
+    paginated lists. Errors: `{ "success": false, "error": { "code",
+    "message" } }` — see ErrorResponse. Validation failures (400)
+    add `error.details` with per-field errors. The API never returns
+    a stack trace.
+
+    ## Pagination, filtering, sorting
+    List endpoints accept `?page=` (default 1, minimum 1) and
+    `?limit=` (default 20, minimum 1, maximum 100 — larger values
+    are clamped to 100). Filters are query parameters documented per
+    endpoint; an invalid enum filter value is 400 VALIDATION_ERROR,
+    except project listing, where an unknown `sortBy`/`sortOrder`
+    silently falls back to the default. `sortOrder` defaults to
+    `desc` for projects and `asc` for tasks.
+
+    ## Rate limits
+    Fixed window, per IP: auth routes (register/login/refresh/logout)
+    20 requests per 15 minutes; all other /api/v1 routes 300 per
+    15 minutes (overridable with RATE_LIMIT_AUTH_MAX /
+    RATE_LIMIT_API_MAX / RATE_LIMIT_WINDOW_MS). Every response
+    carries X-RateLimit-Limit, X-RateLimit-Remaining and
+    X-RateLimit-Reset (unix seconds); a 429 also carries Retry-After
+    and the body `{ success: false, error: { code: "RATE_LIMITED",
+    "message": "Too many requests, try again later" } }`. The docs
+    routes (/api-docs, /openapi.yaml) and /health, /ready are not
+    rate limited.
+
+    ## Analytics (FastAPI service)
+    The analytics endpoints below are Node proxies: the Node API
+    collects the organisation's tasks and POSTs them to the FastAPI
+    analytics service with the X-Service-Key header. The FastAPI
+    service itself is documented separately in
+    `openapi/analytics.yaml` (servers: http://localhost:8000) — its
+    four endpoints (/api/v1/analytics/project-health, /workload,
+    /cycle-time, /delivery), /health, /ready, the X-Service-Key
+    scheme and the TaskInput/AnalyticsRequest schemas live there,
+    not here. A down, unconfigured or timing-out analytics service
+    makes the proxy return 503 ANALYTICS_UNAVAILABLE. Note the
+    store has no completed_at column, so a done task's updatedAt
+    date is used as its completion-date proxy.
+
+    ## Webhooks
+    Outbound: org_owner creates subscriptions; every subscribed
+    event POSTs a WebhookEventPayload JSON body to the subscription
+    URL with headers X-WorkSphere-Signature (`sha256=<hex>`,
+    HMAC-SHA256 of the raw body keyed with the subscription secret)
+    and X-WorkSphere-Event-Id. The secret is shown once, on
+    creation only. Inbound: POST /webhooks/incoming takes no JWT —
+    it is authenticated by X-WorkSphere-Signature (same scheme,
+    keyed with WEBHOOK_INBOUND_SECRET) and replays of an event id
+    return 200 { deduped: true } without re-processing. Stripe:
+    POST /webhooks/stripe is verified with the Stripe-Signature
+    header against STRIPE_WEBHOOK_SECRET and dedups the same way.
+    See the Webhooks and Billing sections below, and
+    docs/API_GUIDE.md for a worked signing example.
+
+    ## Integrations (honest modes)
+    Every integration has two modes, and the API is honest about
+    which one is active; nothing is ever faked:
     - Email: real SMTP when SMTP_HOST/SMTP_USER/SMTP_PASS are set, otherwise
       a clearly-labelled log/outbox mode (delivered: false). See docs/evidence/step-05-integrations.md.
     - Storage: real S3 when S3_BUCKET + AWS keys are set, otherwise local
       storage under STORAGE_DIR (default ./storage). Attachment bytes are
       uploaded/downloaded via the upload/download endpoints below.
-    - Webhooks: outbound subscriptions (HMAC-SHA256 signed, secret shown
-      once on creation) and an HMAC-verified inbound endpoint with replay
-      dedup. No calendar integration is built — the outbound webhook path
-      is the calendar-adjacent integration.
     - Billing: Stripe TEST MODE ONLY, never real money. Checkout returns
       503 BILLING_NOT_CONFIGURED when STRIPE_SECRET_KEY is unset; the org
       plan only becomes 'pro' when a verified Stripe webhook confirms it.
 
-    Realtime (Socket.IO, not REST): the API also runs a Socket.IO server on
-    the same origin as the REST API (http://localhost:4000). Connect with the
-    JWT access token in the handshake (`auth: { token }`); a missing or
-    invalid token fails the handshake. After connecting, join rooms with
-    `join-project { projectId }` or `join-org { orgId }` — membership is
-    checked against the project's organisation (non-members get a
+    ## Realtime (Socket.IO, not REST)
+    The API also runs a Socket.IO server on the same origin as the
+    REST API (http://localhost:4000). Connect with the JWT access
+    token in the handshake (`auth: { token }`); a missing or invalid
+    token fails the handshake. After connecting, join rooms with
+    `join-project { projectId }` or `join-org { orgId }` — membership
+    is checked against the project's organisation (non-members get a
     `join-error` event and never join the room). The server broadcasts
     `task:created`, `task:updated`, `task:deleted`, `comment:added` to the
     `project:<projectId>` room and `project:updated` to the same room; every
@@ -35,68 +123,275 @@ info:
     a task update, `at` ISO timestamp). The server is single-process with
     the default in-memory adapter, so events only reach sockets connected
     to the same process. See `docs/evidence/step-04-realtime-jobs.md`.
+
+    ## Documentation
+    This spec is served by the API itself: Swagger UI at
+    GET http://localhost:4000/api-docs and the raw YAML at
+    GET http://localhost:4000/openapi.yaml. The FastAPI service
+    serves its own docs at http://localhost:8000/docs when running.
 servers:
   - url: http://localhost:4000/api/v1
-  - url: http://localhost:8000/api/v1
-    description: FastAPI analytics service — only the /analytics/delivery endpoint below is served here.
-tags: [Auth, Organizations, Projects, Tasks, Attachments, Analytics, Jobs, Webhooks, Billing, Integrations]
+    description: Node (Express) API — every REST route in this file unless an operation overrides its server.
+tags:
+  - { name: Auth, description: 'Registration, login, token rotation, logout, current user' }
+  - { name: Organizations, description: 'Organisations, invitations, activity' }
+  - { name: Projects, description: Projects and milestones }
+  - { name: Tasks, description: 'Tasks, subtasks, comments' }
+  - { name: Attachments, description: Attachment metadata and file bytes }
+  - { name: Analytics, description: Node proxies to the FastAPI analytics service (see openapi/analytics.yaml) }
+  - { name: Jobs, description: Job queue overview and retries }
+  - { name: Webhooks, description: 'Outbound subscriptions, inbound endpoint, Stripe endpoint' }
+  - { name: Billing, description: Stripe test-mode checkout and subscription state }
+  - { name: Docs, description: 'Health, readiness, and the served API documentation' }
 components:
   securitySchemes:
     bearerAuth: { type: http, scheme: bearer, bearerFormat: JWT }
+  parameters:
+    PageParam:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 1, default: 1 }
+      description: 'Page number, starting at 1.'
+    LimitParam:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+      description: 'Items per page. Values above 100 are clamped to 100.'
+  responses:
+    BadRequest:
+      description: 'Validation error — the request body or a query filter is invalid. error.details carries per-field errors for body validation.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          example: { success: false, error: { code: VALIDATION_ERROR, message: 'Invalid request body', details: { email: ['Invalid email'] } } }
+    Unauthorized:
+      description: 'Missing, invalid or expired access token (or bad webhook/Stripe signature on the no-JWT endpoints).'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          example: { success: false, error: { code: UNAUTHORIZED, message: 'Invalid or expired access token' } }
+    Forbidden:
+      description: 'Not a member of this organisation, or the caller''s role does not allow this action.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          example: { success: false, error: { code: FORBIDDEN, message: 'You do not have access to this resource' } }
+    NotFound:
+      description: 'Resource not found. For cross-tenant resources this is also the answer instead of 403, so existence is never leaked.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          example: { success: false, error: { code: NOT_FOUND, message: 'Resource not found' } }
+    Conflict:
+      description: 'Conflict — a unique value is taken (EMAIL_TAKEN, SLUG_TAKEN) or the optimistic-locking version is stale (STALE_TASK_VERSION).'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          example: { success: false, error: { code: STALE_TASK_VERSION, message: 'Task was updated by someone else (expected version 1, current 2). Reload and retry.' } }
+    RateLimited:
+      description: 'Rate limit hit. Retry after the number of seconds in the Retry-After header.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          example: { success: false, error: { code: RATE_LIMITED, message: 'Too many requests, try again later' } }
+    InternalError:
+      description: 'Unexpected failure. The body never contains a stack trace or internals.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          example: { success: false, error: { code: INTERNAL_ERROR, message: 'Something went wrong' } }
+    ServiceUnavailable:
+      description: 'A downstream service or integration is not configured or is unreachable.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          example: { success: false, error: { code: ANALYTICS_UNAVAILABLE, message: 'Analytics service is unavailable' } }
   schemas:
-    ApiError:
+    ErrorResponse:
       type: object
+      description: |
+        The standard error shape for every error response in this API.
+        `code` is a stable machine-readable string (see the error-code
+        list below); `message` is human-readable; `details` is present
+        only on 400 validation errors, with per-field errors.
+        Error codes used by this API: VALIDATION_ERROR (400),
+        UNAUTHORIZED (401), FORBIDDEN (403), NOT_FOUND (404),
+        EMAIL_TAKEN (409), SLUG_TAKEN (409), STALE_TASK_VERSION (409),
+        ATTACHMENT_TOO_LARGE (400), UNSUPPORTED_FILE_TYPE (400),
+        ATTACHMENT_BYTES_NOT_FOUND (404), INVALID_STRIPE_SIGNATURE (400),
+        RATE_LIMITED (429), INTERNAL_ERROR (500), STORAGE_ERROR (500),
+        ANALYTICS_UNAVAILABLE (503), BILLING_NOT_CONFIGURED (503),
+        WEBHOOK_NOT_CONFIGURED (503), DOCS_UNAVAILABLE (503).
+      required: [success, error]
       properties:
         success: { type: boolean, example: false }
         error:
           type: object
+          required: [code, message]
           properties:
             code: { type: string, example: VALIDATION_ERROR }
-            message: { type: string }
-    RateLimited:
-      type: object
-      description: Returned with HTTP 429 when a rate limit is hit (auth routes are stricter than the API-wide limit).
-      properties:
-        success: { type: boolean, example: false }
-        error:
-          type: object
-          properties:
-            code: { type: string, example: RATE_LIMITED }
-            message: { type: string, example: 'Too many requests, try again later' }
+            message: { type: string, example: 'Invalid request body' }
+            details:
+              type: object
+              description: Per-field errors, only on 400 validation failures.
+              additionalProperties:
+                type: array
+                items: { type: string }
+              example: { email: ['Invalid email'] }
     Pagination:
       type: object
+      description: Returned alongside `data` on every paginated list.
+      required: [page, limit, total, totalPages]
       properties:
         page: { type: integer, example: 1 }
         limit: { type: integer, example: 20 }
         total: { type: integer, example: 42 }
         totalPages: { type: integer, example: 3 }
+    User:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string, format: email, example: alice@example.test }
+        fullName: { type: string, example: Alice Example }
+    AuthResponse:
+      type: object
+      description: Issued on register, login and refresh. The access token lives 15 minutes; the refresh token 7 days. Store the refresh token securely — it is never shown again.
+      required: [accessToken, refreshToken, user]
+      properties:
+        accessToken:
+          type: string
+          description: 'JWT access token (15 minutes). Send as `Authorization: Bearer <token>`.'
+          example: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.placeholder-access-token
+        refreshToken:
+          type: string
+          description: Opaque refresh token (7 days). Rotated on every refresh; presenting a revoked one revokes the whole family.
+          example: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+        user: { $ref: '#/components/schemas/User' }
+    Organization:
+      type: object
+      required: [id, name, slug, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string, example: Acme Corp }
+        slug: { type: string, example: acme-corp, description: 'Unique, lowercase letters, numbers and hyphens only' }
+        createdAt: { type: string, format: date-time }
+    OrgMembership:
+      type: object
+      description: One organisation the caller belongs to, with their role in it.
+      required: [org, role]
+      properties:
+        org: { $ref: '#/components/schemas/Organization' }
+        role: { type: string, enum: [platform_admin, org_owner, project_manager, member, auditor], example: org_owner }
+    Invitation:
+      type: object
+      description: A pending invitation. `tokenHash` is the SHA-256 hash of the invite token (the raw token itself is never stored); the raw token is returned once, on creation, in CreatedInvitation.
+      required: [id, organizationId, email, role, tokenHash, status, expiresAt, invitedBy]
+      properties:
+        id: { type: string, format: uuid }
+        organizationId: { type: string, format: uuid }
+        email: { type: string, format: email, example: bob@example.test }
+        role: { type: string, enum: [org_owner, project_manager, member, auditor], example: member }
+        tokenHash: { type: string, description: 'SHA-256 hex of the invite token' }
+        status: { type: string, example: pending }
+        expiresAt: { type: string, format: date-time, description: '7 days after creation' }
+        invitedBy: { type: string, format: uuid }
+    CreatedInvitation:
+      allOf:
+        - { $ref: '#/components/schemas/Invitation' }
+        - type: object
+          description: Creation response — the ONLY time the raw invite token is returned. Share it with the invitee now; it cannot be retrieved again.
+          required: [token]
+          properties:
+            token: { type: string, description: 'Raw invite token (48 hex characters). The invitee presents it to accept; only its hash is stored.' }
+    Project:
+      type: object
+      required: [id, organizationId, name, status, ownerId, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        organizationId: { type: string, format: uuid }
+        name: { type: string, example: Website redesign }
+        description: { type: string, nullable: true, example: 'Rebuild the marketing site' }
+        status: { type: string, enum: [active, archived, completed], example: active }
+        ownerId: { type: string, format: uuid }
+        createdAt: { type: string, format: date-time }
+    Milestone:
+      type: object
+      required: [id, projectId, organizationId, title, status]
+      properties:
+        id: { type: string, format: uuid }
+        projectId: { type: string, format: uuid }
+        organizationId: { type: string, format: uuid }
+        title: { type: string, example: Beta launch }
+        dueDate: { type: string, format: date, nullable: true, example: '2026-12-31' }
+        status: { type: string, example: open }
     Task:
       type: object
+      required: [id, organizationId, projectId, title, status, priority, version, createdAt, updatedAt]
       properties:
         id: { type: string, format: uuid }
         organizationId: { type: string, format: uuid }
         projectId: { type: string, format: uuid }
         parentTaskId: { type: string, format: uuid, nullable: true, description: Set for subtasks }
         title: { type: string, example: Design homepage }
+        description: { type: string, nullable: true }
         status: { type: string, enum: [todo, in_progress, in_review, done, blocked] }
         priority: { type: string, enum: [low, medium, high, urgent] }
         assigneeId: { type: string, format: uuid, nullable: true }
         dueDate: { type: string, format: date, nullable: true }
         version: { type: integer, example: 1, description: Optimistic-locking version. Send the version you read; a stale version returns 409 STALE_TASK_VERSION. }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    TaskWithSubtasks:
+      allOf:
+        - { $ref: '#/components/schemas/Task' }
+        - type: object
+          properties:
+            subtasks:
+              type: array
+              items: { $ref: '#/components/schemas/Task' }
+    Comment:
+      type: object
+      required: [id, taskId, organizationId, authorId, body, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        taskId: { type: string, format: uuid }
+        organizationId: { type: string, format: uuid }
+        authorId: { type: string, format: uuid }
+        body: { type: string, example: 'Homepage draft is ready for review.' }
+        createdAt: { type: string, format: date-time }
     Attachment:
       type: object
       description: Attachment metadata (Step 5). File bytes are uploaded via POST /tasks/{taskId}/attachments/{attachmentId}/upload and downloaded via the matching /download endpoint; an attachment with no bytes yet returns 404 ATTACHMENT_BYTES_NOT_FOUND on download.
+      required: [id, taskId, organizationId, fileName, storageKey]
       properties:
         id: { type: string, format: uuid }
         taskId: { type: string, format: uuid }
         organizationId: { type: string, format: uuid }
         fileName: { type: string, example: brief.pdf }
         storageKey: { type: string, example: 'attachments/<taskId>/<uuid>-brief.pdf' }
-        contentType: { type: string, example: application/pdf, description: 'Allowlisted only: image/png, image/jpeg, image/webp, application/pdf, text/plain, text/csv, application/vnd.openxmlformats-officedocument.wordprocessingml.document' }
-        sizeBytes: { type: integer, example: 12345, description: '1 to 10485760 (10 MB)' }
+        contentType: { type: string, example: application/pdf, description: 'Allowlisted only: image/png, image/jpeg, image/webp, application/pdf, text/plain, text/csv, application/vnd.openxmlformats-officedocument.wordprocessingml.document', nullable: true }
+        sizeBytes: { type: integer, example: 12345, description: '1 to 10485760 (10 MB)', nullable: true }
         uploadedBy: { type: string, format: uuid, nullable: true }
+        createdAt: { type: string, format: date-time }
+    Activity:
+      type: object
+      description: One audit event. The list endpoint returns the most recent 50.
+      required: [id, organizationId, entityType, entityId, action, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        organizationId: { type: string, format: uuid }
+        actorId: { type: string, format: uuid, nullable: true, description: 'null for system/webhook actors' }
+        entityType: { type: string, example: task }
+        entityId: { type: string, format: uuid }
+        action: { type: string, example: created }
+        changes:
+          type: object
+          description: 'Small before/after snapshot, for example { "title": "Design homepage" }.'
+          additionalProperties: true
+        createdAt: { type: string, format: date-time }
     ProjectHealth:
       type: object
+      description: Computed by the FastAPI analytics service (see openapi/analytics.yaml).
       properties:
         total_tasks: { type: integer, example: 12 }
         done_tasks: { type: integer, example: 7 }
@@ -106,6 +401,7 @@ components:
         health: { type: string, enum: [healthy, at-risk, critical] }
     Workload:
       type: object
+      description: Computed by the FastAPI analytics service (see openapi/analytics.yaml).
       properties:
         by_assignee:
           type: object
@@ -119,12 +415,14 @@ components:
               overdue: { type: integer, example: 0 }
     CycleTime:
       type: object
+      description: Computed by the FastAPI analytics service (see openapi/analytics.yaml).
       properties:
         count: { type: integer, example: 7, description: Completed tasks with both created_at and completed_at }
         average_days: { type: number, nullable: true, example: 4.5, description: null when no tasks are completed }
         median_days: { type: number, nullable: true, example: 4, description: null when no tasks are completed }
     Delivery:
       type: object
+      description: Computed by the FastAPI analytics service (see openapi/analytics.yaml).
       properties:
         total: { type: integer, example: 12 }
         completed: { type: integer, example: 7 }
@@ -138,18 +436,6 @@ components:
             last_28_days: { type: integer, example: 7 }
         average_days: { type: number, nullable: true, example: 4.5, description: null when no tasks are completed }
         median_days: { type: number, nullable: true, example: 4, description: null when no tasks are completed }
-    TaskInput:
-      type: object
-      description: One task as sent to the FastAPI analytics service.
-      required: [id, title, status]
-      properties:
-        id: { type: string }
-        title: { type: string }
-        status: { type: string, enum: [todo, in_progress, in_review, done, blocked] }
-        assignee: { type: string, nullable: true }
-        due_date: { type: string, format: date, nullable: true }
-        created_at: { type: string, format: date, nullable: true }
-        completed_at: { type: string, format: date, nullable: true }
     QueueCounts:
       type: object
       description: Job counts for one queue (waiting/active/completed/failed/delayed).
@@ -197,7 +483,59 @@ components:
         - type: object
           description: Creation response — the ONLY time the secret is returned. Store it now; it cannot be retrieved again.
           properties:
-            secret: { type: string, description: 'HMAC signing secret (hex). Outbound deliveries carry X-WorkSphere-Signature (HMAC-SHA256 of the raw body) and X-WorkSphere-Event-Id.' }
+            secret: { type: string, description: 'HMAC signing secret (hex). Outbound deliveries carry X-WorkSphere-Signature: sha256=<HMAC-SHA256 of the raw body> and X-WorkSphere-Event-Id.' }
+    WebhookEventData:
+      type: object
+      description: 'Small, secret-free task snapshot carried by task/comment events.'
+      properties:
+        taskId: { type: string, format: uuid }
+        title: { type: string, example: Design homepage }
+        status: { type: string, enum: [todo, in_progress, in_review, done, blocked] }
+        version: { type: integer, example: 2 }
+    WebhookEventPayload:
+      type: object
+      description: |
+        The JSON body POSTed to an outbound subscriber's URL for every
+        subscribed event, and the shape accepted by the inbound endpoint.
+        Delivered with headers X-WorkSphere-Signature
+        (`sha256=<hex>`, HMAC-SHA256 of the raw body keyed with the
+        subscription secret) and X-WorkSphere-Event-Id (the same value
+        as `id`). Delivery jobs are idempotent per webhook+event
+        (`webhook:<webhookId>:<eventId>`), so a retried delivery does
+        not double-deliver.
+      required: [id, type, organizationId, projectId, actorId, at, data]
+      properties:
+        id: { type: string, format: uuid, description: 'Fresh id per domain event; also the delivery idempotency key suffix' }
+        type: { type: string, enum: [task.created, task.updated, task.deleted, comment.added] }
+        organizationId: { type: string, format: uuid }
+        projectId: { type: string, format: uuid }
+        taskId: { type: string, format: uuid, description: 'Present on task and comment events' }
+        actorId: { type: string, format: uuid, description: 'User who made the change' }
+        at: { type: string, format: date-time, description: 'ISO timestamp of the domain event' }
+        data: { $ref: '#/components/schemas/WebhookEventData' }
+      example:
+        id: 11111111-1111-4111-8111-111111111111
+        type: task.created
+        organizationId: 22222222-2222-4222-8222-222222222222
+        projectId: 33333333-3333-4333-8333-333333333333
+        taskId: 44444444-4444-4444-8444-444444444444
+        actorId: 55555555-5555-4555-8555-555555555555
+        at: '2026-12-05T10:00:00.000Z'
+        data: { taskId: 44444444-4444-4444-8444-444444444444, title: Design homepage, status: todo, version: 1 }
+    InboundWebhookEvent:
+      type: object
+      description: |
+        Body accepted by POST /webhooks/incoming. Any JSON object with
+        a string `id` and `type` is accepted and stored for dedup;
+        when `organizationId` names a real organisation, an activity
+        event is recorded. Authentication is the
+        X-WorkSphere-Signature header, not JWT.
+      required: [id, type]
+      properties:
+        id: { type: string, description: 'Stable event id, used for dedup — a replay returns 200 { deduped: true }' }
+        type: { type: string, example: task.created }
+        organizationId: { type: string, format: uuid }
+      example: { id: evt_example_001, type: task.created, organizationId: 22222222-2222-4222-8222-222222222222 }
     BillingSubscription:
       type: object
       description: Stored billing state for an organisation. plan is 'free' and status 'none' until a verified Stripe webhook confirms a subscription. Stripe test mode only.
@@ -236,13 +574,29 @@ paths:
               required: [email, password, fullName]
               properties:
                 email: { type: string, format: email, example: alice@example.test }
-                password: { type: string, minLength: 8 }
-                fullName: { type: string, example: Alice Example }
+                password: { type: string, minLength: 8, description: 'At least 8 characters', example: ExamplePass123 }
+                fullName: { type: string, minLength: 1, maxLength: 100, example: Alice Example }
+            example: { email: alice@example.test, password: ExamplePass123, fullName: Alice Example }
       responses:
-        '201': { description: Created — returns accessToken (15 min), refreshToken, user }
-        '400': { description: Validation error, content: { application/json: { schema: { $ref: '#/components/schemas/ApiError' } } } }
-        '409': { description: Email already registered }
-        '429': { description: Rate limited, content: { application/json: { schema: { $ref: '#/components/schemas/RateLimited' } } } }
+        '201':
+          description: Created — returns accessToken (15 min), refreshToken (7 days), user
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { $ref: '#/components/schemas/AuthResponse' } } }
+              example:
+                success: true
+                data:
+                  accessToken: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.placeholder-access-token
+                  refreshToken: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+                  user: { id: 11111111-1111-4111-8111-111111111111, email: alice@example.test, fullName: Alice Example }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '409':
+          description: 'Email already registered (EMAIL_TAKEN)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              example: { success: false, error: { code: EMAIL_TAKEN, message: 'Email is already registered' } }
+        '429': { $ref: '#/components/responses/RateLimited' }
   /auth/login:
     post:
       tags: [Auth]
@@ -255,12 +609,23 @@ paths:
               type: object
               required: [email, password]
               properties:
-                email: { type: string, format: email }
-                password: { type: string }
+                email: { type: string, format: email, example: alice@example.test }
+                password: { type: string, example: ExamplePass123 }
+            example: { email: alice@example.test, password: ExamplePass123 }
       responses:
-        '200': { description: Tokens issued }
-        '401': { description: Invalid email or password }
-        '429': { description: Rate limited, content: { application/json: { schema: { $ref: '#/components/schemas/RateLimited' } } } }
+        '200':
+          description: Tokens issued
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { $ref: '#/components/schemas/AuthResponse' } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401':
+          description: 'Invalid email or password'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              example: { success: false, error: { code: UNAUTHORIZED, message: 'Invalid email or password' } }
+        '429': { $ref: '#/components/responses/RateLimited' }
   /auth/refresh:
     post:
       tags: [Auth]
@@ -273,16 +638,26 @@ paths:
             schema:
               type: object
               required: [refreshToken]
-              properties: { refreshToken: { type: string } }
+              properties: { refreshToken: { type: string, example: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef } }
       responses:
-        '200': { description: New token pair; the old refresh token is revoked }
-        '401': { description: Invalid, expired, or reused refresh token }
-        '429': { description: Rate limited, content: { application/json: { schema: { $ref: '#/components/schemas/RateLimited' } } } }
+        '200':
+          description: New token pair; the old refresh token is revoked
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { $ref: '#/components/schemas/AuthResponse' } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401':
+          description: 'Invalid, expired, or reused refresh token'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              example: { success: false, error: { code: UNAUTHORIZED, message: 'Refresh token reuse detected; all tokens for this session were revoked' } }
+        '429': { $ref: '#/components/responses/RateLimited' }
   /auth/logout:
     post:
       tags: [Auth]
-      security: [{ bearerAuth: [] }]
       summary: Log out (revoke a refresh token)
+      description: No JWT is needed — the refresh token in the body is what gets revoked. Revoking an unknown or already-revoked token still returns 200.
       requestBody:
         required: true
         content:
@@ -290,23 +665,46 @@ paths:
             schema:
               type: object
               required: [refreshToken]
-              properties: { refreshToken: { type: string } }
+              properties: { refreshToken: { type: string, example: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef } }
       responses:
-        '200': { description: Logged out }
+        '200':
+          description: Logged out
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { type: object, required: [loggedOut], properties: { loggedOut: { type: boolean, example: true } } } } }
+              example: { success: true, data: { loggedOut: true } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '429': { $ref: '#/components/responses/RateLimited' }
   /auth/me:
     get:
       tags: [Auth]
       security: [{ bearerAuth: [] }]
       summary: Current user
       responses:
-        '200': { description: User id, email, fullName }
-        '401': { description: Invalid or expired access token }
+        '200':
+          description: User id, email, fullName
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { $ref: '#/components/schemas/User' } } }
+              example: { success: true, data: { id: 11111111-1111-4111-8111-111111111111, email: alice@example.test, fullName: Alice Example } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
   /organizations:
     get:
       tags: [Organizations]
       security: [{ bearerAuth: [] }]
       summary: List my organisations
-      responses: { '200': { description: Organisations with my role in each } }
+      responses:
+        '200':
+          description: Organisations with my role in each
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { type: array, items: { $ref: '#/components/schemas/OrgMembership' } } } }
+              example:
+                success: true
+                data: [{ org: { id: 22222222-2222-4222-8222-222222222222, name: Acme Corp, slug: acme-corp, createdAt: '2026-12-05T10:00:00.000Z' }, role: org_owner }]
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
     post:
       tags: [Organizations]
       security: [{ bearerAuth: [] }]
@@ -319,9 +717,85 @@ paths:
               type: object
               required: [name, slug]
               properties:
-                name: { type: string, example: Acme Corp }
-                slug: { type: string, example: acme-corp }
-      responses: { '201': { description: Created } }
+                name: { type: string, minLength: 1, maxLength: 100, example: Acme Corp }
+                slug: { type: string, minLength: 1, maxLength: 100, pattern: '^[a-z0-9-]+$', example: acme-corp, description: 'Lowercase letters, numbers and hyphens only' }
+            example: { name: Acme Corp, slug: acme-corp }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { $ref: '#/components/schemas/Organization' } } }
+              example:
+                success: true
+                data: { id: 22222222-2222-4222-8222-222222222222, name: Acme Corp, slug: acme-corp, createdAt: '2026-12-05T10:00:00.000Z' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409':
+          description: 'Slug already taken (SLUG_TAKEN)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              example: { success: false, error: { code: SLUG_TAKEN, message: 'Organisation slug is already taken' } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /organizations/{orgId}:
+    get:
+      tags: [Organizations]
+      security: [{ bearerAuth: [] }]
+      summary: Get one organisation
+      parameters: [{ name: orgId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200':
+          description: Organisation
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { $ref: '#/components/schemas/Organization' } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /organizations/{orgId}/invitations:
+    post:
+      tags: [Organizations]
+      security: [{ bearerAuth: [] }]
+      summary: Invite a user to the organisation (org_owner or project_manager)
+      description: The raw invite token is returned once, in this response only — share it with the invitee. Only the SHA-256 hash is stored. Invitations expire after 7 days.
+      parameters: [{ name: orgId, in: path, required: true, schema: { type: string, format: uuid } }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email, example: bob@example.test }
+                role: { type: string, enum: [org_owner, project_manager, member, auditor], default: member, description: 'Defaults to member' }
+            example: { email: bob@example.test, role: member }
+      responses:
+        '201':
+          description: 'Created invitation, including the raw token (once only)'
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { $ref: '#/components/schemas/CreatedInvitation' } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Not a member, or role may not invite (member/auditor)', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+    get:
+      tags: [Organizations]
+      security: [{ bearerAuth: [] }]
+      summary: List invitations for an organisation (any member)
+      parameters: [{ name: orgId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200':
+          description: Invitations (raw tokens are never listed — only the stored hash)
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { type: array, items: { $ref: '#/components/schemas/Invitation' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/RateLimited' }
   /organizations/{orgId}/projects:
     get:
       tags: [Projects]
@@ -331,13 +805,19 @@ paths:
         - { name: orgId, in: path, required: true, schema: { type: string, format: uuid } }
         - { name: search, in: query, schema: { type: string }, description: Matches project name or description (case-insensitive) }
         - { name: status, in: query, schema: { type: string, enum: [active, archived, completed] } }
-        - { name: sortBy, in: query, schema: { type: string, enum: [name, created_at], default: created_at } }
-        - { name: sortOrder, in: query, schema: { type: string, enum: [asc, desc], default: desc } }
-        - { name: page, in: query, schema: { type: integer, default: 1 } }
-        - { name: limit, in: query, schema: { type: integer, default: 20 } }
+        - { name: sortBy, in: query, schema: { type: string, enum: [name, created_at], default: created_at }, description: 'Unknown values fall back to created_at (no 400).' }
+        - { name: sortOrder, in: query, schema: { type: string, enum: [asc, desc], default: desc }, description: 'Unknown values fall back to desc (no 400).' }
+        - { $ref: '#/components/parameters/PageParam' }
+        - { $ref: '#/components/parameters/LimitParam' }
       responses:
-        '200': { description: Paginated projects, content: { application/json: { schema: { type: object, properties: { success: { type: boolean }, data: { type: array, items: { type: object } }, pagination: { $ref: '#/components/schemas/Pagination' } } } } } }
-        '403': { description: Not a member of this organisation }
+        '200':
+          description: Paginated projects
+          content:
+            application/json:
+              schema: { type: object, required: [success, data, pagination], properties: { success: { type: boolean, example: true }, data: { type: array, items: { $ref: '#/components/schemas/Project' } }, pagination: { $ref: '#/components/schemas/Pagination' } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/RateLimited' }
     post:
       tags: [Projects]
       security: [{ bearerAuth: [] }]
@@ -351,16 +831,28 @@ paths:
               type: object
               required: [name]
               properties:
-                name: { type: string }
-                description: { type: string }
+                name: { type: string, minLength: 1, maxLength: 200, example: Website redesign }
+                description: { type: string, maxLength: 2000, example: 'Rebuild the marketing site' }
+            example: { name: Website redesign, description: 'Rebuild the marketing site' }
       responses:
-        '201': { description: Created }
-        '403': { description: Role does not allow this action (member/auditor) }
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { $ref: '#/components/schemas/Project' } } }
+              example:
+                success: true
+                data: { id: 33333333-3333-4333-8333-333333333333, organizationId: 22222222-2222-4222-8222-222222222222, name: Website redesign, description: 'Rebuild the marketing site', status: active, ownerId: 11111111-1111-4111-8111-111111111111, createdAt: '2026-12-05T10:00:00.000Z' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Not a member, or role does not allow this action (member/auditor)', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
   /organizations/{orgId}/projects/{projectId}:
     patch:
       tags: [Projects]
       security: [{ bearerAuth: [] }]
       summary: Update a project (org_owner or project_manager)
+      description: At least one of name, description, status must be present. A project that does not exist, or belongs to another organisation, is answered 403, not 404.
       parameters:
         - { name: orgId, in: path, required: true, schema: { type: string, format: uuid } }
         - { name: projectId, in: path, required: true, schema: { type: string, format: uuid } }
@@ -371,34 +863,124 @@ paths:
             schema:
               type: object
               properties:
-                name: { type: string }
-                description: { type: string, nullable: true }
+                name: { type: string, minLength: 1, maxLength: 200 }
+                description: { type: string, maxLength: 2000, nullable: true }
                 status: { type: string, enum: [active, archived, completed] }
+            example: { status: completed }
       responses:
-        '200': { description: Updated project }
-        '400': { description: No fields to update }
-        '403': { description: Not a member, wrong organisation, or role does not allow this action }
+        '200':
+          description: Updated project
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { $ref: '#/components/schemas/Project' } } }
+        '400':
+          description: 'No fields to update'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              example: { success: false, error: { code: VALIDATION_ERROR, message: 'At least one field to update is required' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Not a member, wrong organisation, project does not exist, or role does not allow this action', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
     delete:
       tags: [Projects]
       security: [{ bearerAuth: [] }]
       summary: Delete a project and its tasks (org_owner only; cascades to tasks, comments, attachments, milestones)
+      description: A project that does not exist, or belongs to another organisation, is answered 403, not 404.
       parameters:
         - { name: orgId, in: path, required: true, schema: { type: string, format: uuid } }
         - { name: projectId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
-        '200': { description: '{ deleted: true, id }' }
-        '403': { description: Not org_owner }
+        '200':
+          description: '{ deleted: true, id }'
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { type: object, required: [deleted, id], properties: { deleted: { type: boolean, example: true }, id: { type: string, format: uuid } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Not org_owner, or project does not exist / belongs to another organisation', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /organizations/{orgId}/projects/{projectId}/milestones:
+    post:
+      tags: [Projects]
+      security: [{ bearerAuth: [] }]
+      summary: Create a milestone (org_owner or project_manager)
+      description: A project that does not exist, or belongs to another organisation, is answered 403, not 404.
+      parameters:
+        - { name: orgId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: projectId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title]
+              properties:
+                title: { type: string, minLength: 1, maxLength: 200, example: Beta launch }
+                dueDate: { type: string, format: date, example: '2026-12-31' }
+            example: { title: Beta launch, dueDate: '2026-12-31' }
+      responses:
+        '201':
+          description: Created milestone (status 'open')
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { $ref: '#/components/schemas/Milestone' } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Not a member, wrong organisation, project does not exist, or role does not allow this action', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+    get:
+      tags: [Projects]
+      security: [{ bearerAuth: [] }]
+      summary: List milestones for a project (any member)
+      description: A project that does not exist, or belongs to another organisation, is answered 403, not 404. Not paginated.
+      parameters:
+        - { name: orgId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: projectId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Milestones
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { type: array, items: { $ref: '#/components/schemas/Milestone' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Not a member, wrong organisation, or project does not exist', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
   /organizations/{orgId}/activity:
     get:
       tags: [Organizations]
       security: [{ bearerAuth: [] }]
-      summary: Activity / audit for an organisation, filterable by actor and entity
+      summary: Activity / audit for an organisation, filterable by actor and entity (any member)
       parameters:
         - { name: orgId, in: path, required: true, schema: { type: string, format: uuid } }
         - { name: actorId, in: query, schema: { type: string, format: uuid } }
         - { name: entityType, in: query, schema: { type: string, example: task } }
         - { name: entityId, in: query, schema: { type: string, format: uuid } }
-      responses: { '200': { description: Most recent 50 activity events } }
+      responses:
+        '200':
+          description: Most recent 50 activity events (not paginated)
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { type: array, items: { $ref: '#/components/schemas/Activity' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /projects/{projectId}:
+    get:
+      tags: [Projects]
+      security: [{ bearerAuth: [] }]
+      summary: Get one project
+      parameters: [{ name: projectId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200':
+          description: Project
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { $ref: '#/components/schemas/Project' } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Not a member of the project''s organisation', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
   /projects/{projectId}/tasks:
     get:
       tags: [Tasks]
@@ -410,15 +992,30 @@ paths:
         - { name: status, in: query, schema: { type: string, enum: [todo, in_progress, in_review, done, blocked] } }
         - { name: priority, in: query, schema: { type: string, enum: [low, medium, high, urgent] } }
         - { name: assigneeId, in: query, schema: { type: string, format: uuid } }
-        - { name: dueDate, in: query, schema: { type: string, format: date } }
+        - { name: dueDate, in: query, schema: { type: string, format: date }, description: Tasks due exactly on this date }
         - { name: dueBefore, in: query, schema: { type: string, format: date } }
         - { name: dueAfter, in: query, schema: { type: string, format: date } }
         - { name: parentTaskId, in: query, schema: { type: string, format: uuid }, description: List subtasks of one task }
         - { name: sortBy, in: query, schema: { type: string, enum: [due_date, created_at], default: created_at } }
         - { name: sortOrder, in: query, schema: { type: string, enum: [asc, desc], default: asc } }
-        - { name: page, in: query, schema: { type: integer, default: 1 } }
-        - { name: limit, in: query, schema: { type: integer, default: 20 } }
-      responses: { '200': { description: Paginated tasks }, '400': { description: Invalid filter value }, '403': { description: Not a member } }
+        - { $ref: '#/components/parameters/PageParam' }
+        - { $ref: '#/components/parameters/LimitParam' }
+      responses:
+        '200':
+          description: Paginated tasks
+          content:
+            application/json:
+              schema: { type: object, required: [success, data, pagination], properties: { success: { type: boolean, example: true }, data: { type: array, items: { $ref: '#/components/schemas/Task' } }, pagination: { $ref: '#/components/schemas/Pagination' } } }
+        '400':
+          description: 'Invalid filter value (status, priority, sortBy or sortOrder)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              example: { success: false, error: { code: VALIDATION_ERROR, message: 'Invalid status: shipped' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Not a member of the project''s organisation', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
     post:
       tags: [Tasks]
       security: [{ bearerAuth: [] }]
@@ -432,14 +1029,40 @@ paths:
               type: object
               required: [title]
               properties:
-                title: { type: string }
-                description: { type: string }
-                status: { type: string, enum: [todo, in_progress, in_review, done, blocked] }
-                priority: { type: string, enum: [low, medium, high, urgent] }
+                title: { type: string, minLength: 1, maxLength: 300, example: Design homepage }
+                description: { type: string, maxLength: 5000 }
+                status: { type: string, enum: [todo, in_progress, in_review, done, blocked], default: todo }
+                priority: { type: string, enum: [low, medium, high, urgent], default: medium }
                 assigneeId: { type: string, format: uuid, nullable: true }
-                dueDate: { type: string, format: date, nullable: true }
+                dueDate: { type: string, format: date, nullable: true, example: '2026-12-20' }
                 parentTaskId: { type: string, format: uuid, nullable: true, description: Create as a subtask }
-      responses: { '201': { description: Created, version 1 }, '403': { description: Auditor cannot create tasks } }
+            example: { title: Design homepage, status: todo, priority: high, dueDate: '2026-12-20' }
+      responses:
+        '201':
+          description: Created, version 1
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { $ref: '#/components/schemas/Task' } } }
+              example:
+                success: true
+                data:
+                  id: 44444444-4444-4444-8444-444444444444
+                  organizationId: 22222222-2222-4222-8222-222222222222
+                  projectId: 33333333-3333-4333-8333-333333333333
+                  parentTaskId: null
+                  title: Design homepage
+                  status: todo
+                  priority: high
+                  assigneeId: null
+                  dueDate: '2026-12-20'
+                  version: 1
+                  createdAt: '2026-12-05T10:00:00.000Z'
+                  updatedAt: '2026-12-05T10:00:00.000Z'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Not a member, or auditor cannot create tasks', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
   /tasks/{taskId}:
     get:
       tags: [Tasks]
@@ -447,13 +1070,28 @@ paths:
       summary: Get a task, including its subtasks
       parameters: [{ name: taskId, in: path, required: true, schema: { type: string, format: uuid } }]
       responses:
-        '200': { description: Task with a `subtasks` array }
-        '404': { description: Not found (also returned for another tenant's task) }
+        '200':
+          description: Task with a `subtasks` array
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { $ref: '#/components/schemas/TaskWithSubtasks' } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Not a member of the task''s organisation', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '404': { description: 'Not found (also returned for another tenant''s task)', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
     patch:
       tags: [Tasks]
       security: [{ bearerAuth: [] }]
       summary: Update a task (optimistic locking)
-      parameters: [{ name: taskId, in: path, required: true, schema: { type: string, format: uuid } }]
+      description: |
+        `version` is required — send the version you read. The version
+        may also be sent as an `If-Match` header instead of in the body.
+        A stale version returns 409 STALE_TASK_VERSION: reload the task
+        and retry. Only the fields present are changed; assigneeId and
+        dueDate may be set to null to clear them.
+      parameters:
+        - { name: taskId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: If-Match, in: header, required: false, schema: { type: integer }, description: 'Alternative to body.version — the version the client read.' }
       requestBody:
         required: true
         content:
@@ -462,32 +1100,110 @@ paths:
               type: object
               required: [version]
               properties:
-                title: { type: string }
+                title: { type: string, minLength: 1, maxLength: 300 }
+                description: { type: string, maxLength: 5000 }
                 status: { type: string, enum: [todo, in_progress, in_review, done, blocked] }
-                version: { type: integer, example: 1, description: Version read by the client }
+                priority: { type: string, enum: [low, medium, high, urgent] }
+                assigneeId: { type: string, format: uuid, nullable: true }
+                dueDate: { type: string, format: date, nullable: true }
+                version: { type: integer, minimum: 1, example: 1, description: Version read by the client }
+            example: { status: in_progress, version: 1 }
       responses:
-        '200': { description: Updated, version incremented }
-        '403': { description: Auditor cannot update tasks }
-        '409': { description: STALE_TASK_VERSION — reload and retry }
+        '200':
+          description: Updated, version incremented
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { $ref: '#/components/schemas/Task' } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Not a member, or auditor cannot update tasks', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: 'STALE_TASK_VERSION — reload and retry'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              example: { success: false, error: { code: STALE_TASK_VERSION, message: 'Task was updated by someone else (expected version 1, current 2). Reload and retry.' } }
+        '429': { $ref: '#/components/responses/RateLimited' }
     delete:
       tags: [Tasks]
       security: [{ bearerAuth: [] }]
       summary: Delete a task and its subtasks (org_owner or project_manager)
       parameters: [{ name: taskId, in: path, required: true, schema: { type: string, format: uuid } }]
       responses:
-        '200': { description: '{ deleted: true, id }' }
-        '403': { description: Member/auditor cannot delete tasks }
+        '200':
+          description: '{ deleted: true, id }'
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { type: object, required: [deleted, id], properties: { deleted: { type: boolean, example: true }, id: { type: string, format: uuid } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Member/auditor cannot delete tasks', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /tasks/{taskId}/comments:
+    post:
+      tags: [Tasks]
+      security: [{ bearerAuth: [] }]
+      summary: Add a comment to a task (member or above; auditor is read-only)
+      parameters: [{ name: taskId, in: path, required: true, schema: { type: string, format: uuid } }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [body]
+              properties:
+                body: { type: string, minLength: 1, maxLength: 5000, example: 'Homepage draft is ready for review.' }
+            example: { body: 'Homepage draft is ready for review.' }
+      responses:
+        '201':
+          description: Created comment
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { $ref: '#/components/schemas/Comment' } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Not a member, or auditor cannot comment', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+    get:
+      tags: [Tasks]
+      security: [{ bearerAuth: [] }]
+      summary: List comments on a task (any member)
+      description: Not paginated.
+      parameters: [{ name: taskId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200':
+          description: Comments
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { type: array, items: { $ref: '#/components/schemas/Comment' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Not a member of the task''s organisation', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
   /tasks/{taskId}/attachments:
     get:
       tags: [Attachments]
       security: [{ bearerAuth: [] }]
-      summary: List attachment metadata for a task
+      summary: List attachment metadata for a task (any member)
       parameters: [{ name: taskId, in: path, required: true, schema: { type: string, format: uuid } }]
-      responses: { '200': { description: Attachment metadata, content: { application/json: { schema: { type: object, properties: { success: { type: boolean }, data: { type: array, items: { $ref: '#/components/schemas/Attachment' } } } } } } } }
+      responses:
+        '200':
+          description: Attachment metadata
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { type: array, items: { $ref: '#/components/schemas/Attachment' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Not a member of the task''s organisation', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
     post:
       tags: [Attachments]
       security: [{ bearerAuth: [] }]
-      summary: Record attachment metadata (member or above; no file bytes are uploaded in Step 2)
+      summary: Record attachment metadata (member or above; no file bytes are uploaded here)
+      description: Records the metadata only — upload the file bytes afterwards with POST /tasks/{taskId}/attachments/{attachmentId}/upload. `storageKey` is optional; when omitted it is generated as attachments/<taskId>/<uuid>-<fileName>.
       parameters: [{ name: taskId, in: path, required: true, schema: { type: string, format: uuid } }]
       requestBody:
         required: true
@@ -497,13 +1213,22 @@ paths:
               type: object
               required: [fileName, contentType, sizeBytes]
               properties:
-                fileName: { type: string, example: brief.pdf, description: Plain file name — no slashes or '..' }
-                contentType: { type: string, example: application/pdf }
-                sizeBytes: { type: integer, example: 12345, description: '1 to 10485760' }
-                storageKey: { type: string, description: Optional; generated as attachments/<taskId>/<uuid>-<fileName> when omitted }
+                fileName: { type: string, minLength: 1, maxLength: 255, example: brief.pdf, description: Plain file name — no slashes or '..' }
+                contentType: { type: string, example: application/pdf, description: 'Allowlisted only: image/png, image/jpeg, image/webp, application/pdf, text/plain, text/csv, application/vnd.openxmlformats-officedocument.wordprocessingml.document' }
+                sizeBytes: { type: integer, minimum: 1, maximum: 10485760, example: 12345, description: '1 to 10485760 (10 MB)' }
+                storageKey: { type: string, minLength: 1, maxLength: 500, description: Optional; a relative key — no leading slash or '..' }
+            example: { fileName: brief.pdf, contentType: application/pdf, sizeBytes: 12345 }
       responses:
-        '201': { description: Created attachment metadata }
-        '400': { description: Invalid type, oversized file, or path-like fileName }
+        '201':
+          description: Created attachment metadata
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { $ref: '#/components/schemas/Attachment' } } }
+        '400': { description: 'Invalid type, oversized file, or path-like fileName', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Not a member, or auditor cannot add attachments', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
   /tasks/{taskId}/attachments/{attachmentId}:
     get:
       tags: [Attachments]
@@ -513,18 +1238,33 @@ paths:
         - { name: taskId, in: path, required: true, schema: { type: string, format: uuid } }
         - { name: attachmentId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
-        '200': { description: Attachment metadata }
-        '404': { description: Not found }
+        '200':
+          description: Attachment metadata
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { $ref: '#/components/schemas/Attachment' } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Not a member of the task''s organisation', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '404': { description: 'Not found (also when the attachment belongs to another task)', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
     delete:
       tags: [Attachments]
       security: [{ bearerAuth: [] }]
       summary: Delete attachment metadata (org_owner or project_manager)
+      description: Also deletes the stored bytes (best-effort — a missing object never fails the metadata delete).
       parameters:
         - { name: taskId, in: path, required: true, schema: { type: string, format: uuid } }
         - { name: attachmentId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
-        '200': { description: '{ deleted: true, id }' }
-        '403': { description: Member/auditor cannot delete attachments }
+        '200':
+          description: '{ deleted: true, id }'
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { type: object, required: [deleted, id], properties: { deleted: { type: boolean, example: true }, id: { type: string, format: uuid } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Member/auditor cannot delete attachments', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
   /tasks/{taskId}/attachments/{attachmentId}/upload:
     post:
       tags: [Attachments]
@@ -546,14 +1286,31 @@ paths:
           multipart/form-data:
             schema:
               type: object
+              required: [file]
               properties:
-                file: { type: string, format: binary }
+                file: { type: string, format: binary, description: 'File bytes, max 10 MB' }
       responses:
-        '200': { description: Updated attachment metadata (sizeBytes/contentType from the uploaded file) }
-        '400': { description: 'Oversize file or disallowed type (ATTACHMENT_TOO_LARGE / VALIDATION_ERROR)' }
-        '401': { description: Invalid or expired access token }
-        '403': { description: Not a member of this organisation }
-        '404': { description: Task or attachment not found }
+        '200':
+          description: Updated attachment metadata (sizeBytes/contentType from the uploaded file)
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { $ref: '#/components/schemas/Attachment' } } }
+        '400':
+          description: 'No file field, oversize file (ATTACHMENT_TOO_LARGE) or disallowed type (UNSUPPORTED_FILE_TYPE)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              example: { success: false, error: { code: UNSUPPORTED_FILE_TYPE, message: 'File type not allowed: application/x-executable' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Not a member of this organisation, or auditor cannot upload', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '404': { description: 'Task or attachment not found', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500':
+          description: 'Could not store attachment bytes (STORAGE_ERROR)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              example: { success: false, error: { code: STORAGE_ERROR, message: 'Could not store attachment bytes' } }
   /tasks/{taskId}/attachments/{attachmentId}/download:
     get:
       tags: [Attachments]
@@ -563,10 +1320,20 @@ paths:
         - { name: taskId, in: path, required: true, schema: { type: string, format: uuid } }
         - { name: attachmentId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
-        '200': { description: File bytes, with the stored content type }
-        '401': { description: Invalid or expired access token }
-        '403': { description: Not a member of this organisation }
-        '404': { description: 'Attachment not found, or no bytes stored yet (ATTACHMENT_BYTES_NOT_FOUND — metadata-only attachment)' }
+        '200':
+          description: File bytes, with the stored content type and a Content-Disposition attachment header
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Not a member of this organisation', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '404':
+          description: 'Attachment not found, or no bytes stored yet (ATTACHMENT_BYTES_NOT_FOUND — metadata-only attachment)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              example: { success: false, error: { code: ATTACHMENT_BYTES_NOT_FOUND, message: 'This attachment has no stored bytes yet (metadata only)' } }
+        '429': { $ref: '#/components/responses/RateLimited' }
   /organizations/{orgId}/webhooks:
     get:
       tags: [Webhooks]
@@ -574,19 +1341,25 @@ paths:
       summary: List outbound webhook subscriptions (org_owner only; secrets never listed)
       parameters: [{ name: orgId, in: path, required: true, schema: { type: string, format: uuid } }]
       responses:
-        '200': { description: Webhook subscriptions without secrets, content: { application/json: { schema: { type: object, properties: { success: { type: boolean }, data: { type: array, items: { $ref: '#/components/schemas/OrgWebhook' } } } } } } }
-        '401': { description: Invalid or expired access token }
-        '403': { description: Not org_owner }
-        '404': { description: Organisation not found }
+        '200':
+          description: Webhook subscriptions without secrets
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { type: array, items: { $ref: '#/components/schemas/OrgWebhook' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Not org_owner', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
     post:
       tags: [Webhooks]
       security: [{ bearerAuth: [] }]
       summary: Create an outbound webhook subscription (org_owner only; secret returned once)
       description: |
         Outbound deliveries POST the event JSON to `url` with headers
-        X-WorkSphere-Signature (HMAC-SHA256 of the raw body, keyed with the
-        subscription secret) and X-WorkSphere-Event-Id. The secret is in
-        the 201 response only — it is never returned again.
+        X-WorkSphere-Signature (`sha256=<hex>`, HMAC-SHA256 of the raw
+        body, keyed with the subscription secret) and
+        X-WorkSphere-Event-Id (the event id). The secret is in the
+        201 response only — it is never returned again. See
+        WebhookEventPayload for the event body.
       parameters: [{ name: orgId, in: path, required: true, schema: { type: string, format: uuid } }]
       requestBody:
         required: true
@@ -597,13 +1370,30 @@ paths:
               required: [url, events]
               properties:
                 url: { type: string, format: uri, example: 'https://example.com/hooks/worksphere' }
-                events: { type: array, items: { type: string, enum: [task.created, task.updated, task.deleted, comment.added] } }
+                events:
+                  type: array
+                  minItems: 1
+                  items: { type: string, enum: [task.created, task.updated, task.deleted, comment.added] }
+            example: { url: 'https://example.com/hooks/worksphere', events: [task.created, task.updated] }
       responses:
-        '201': { description: 'Created webhook including the secret (once only)', content: { application/json: { schema: { type: object, properties: { success: { type: boolean }, data: { $ref: '#/components/schemas/CreatedWebhook' } } } } } }
-        '400': { description: Invalid URL or unknown event name }
-        '401': { description: Invalid or expired access token }
-        '403': { description: Not org_owner }
-        '404': { description: Organisation not found }
+        '201':
+          description: 'Created webhook including the secret (once only)'
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { $ref: '#/components/schemas/CreatedWebhook' } } }
+              example:
+                success: true
+                data:
+                  id: 66666666-6666-4666-8666-666666666666
+                  organizationId: 22222222-2222-4222-8222-222222222222
+                  url: 'https://example.com/hooks/worksphere'
+                  events: [task.created, task.updated]
+                  createdAt: '2026-12-05T10:00:00.000Z'
+                  secret: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+        '400': { description: 'Invalid URL or unknown event name', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Not org_owner', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
   /organizations/{orgId}/webhooks/{webhookId}:
     delete:
       tags: [Webhooks]
@@ -613,38 +1403,54 @@ paths:
         - { name: orgId, in: path, required: true, schema: { type: string, format: uuid } }
         - { name: webhookId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
-        '200': { description: '{ deleted: true, id }' }
-        '401': { description: Invalid or expired access token }
-        '403': { description: Not org_owner }
-        '404': { description: Webhook not found }
+        '200':
+          description: '{ deleted: true, id }'
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { type: object, required: [deleted, id], properties: { deleted: { type: boolean, example: true }, id: { type: string, format: uuid } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Not org_owner', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '404': { description: 'Webhook not found (or belongs to another organisation)', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
   /webhooks/incoming:
     post:
       tags: [Webhooks]
       summary: Inbound webhook endpoint (HMAC-verified, no JWT)
       description: |
         No JWT — authentication is the X-WorkSphere-Signature header
-        (HMAC-SHA256 of the raw body, keyed with WEBHOOK_INBOUND_SECRET).
-        A replayed event id returns 200 { deduped: true } without
-        re-processing. Returns 503 WEBHOOK_NOT_CONFIGURED when
-        WEBHOOK_INBOUND_SECRET is unset.
+        (HMAC-SHA256 of the raw body, keyed with WEBHOOK_INBOUND_SECRET;
+        `sha256=<hex>` or bare hex). A replayed event id returns 200
+        { deduped: true } without re-processing. Returns 503
+        WEBHOOK_NOT_CONFIGURED when WEBHOOK_INBOUND_SECRET is unset.
+        The body must be valid JSON with a string `id` and `type`;
+        when `organizationId` names a real organisation an activity
+        event is recorded. Receivers verify outbound deliveries the
+        same way (see WebhookEventPayload and docs/API_GUIDE.md).
       parameters:
-        - { name: X-WorkSphere-Signature, in: header, required: true, schema: { type: string }, description: 'HMAC-SHA256 hex of the raw request body' }
+        - { name: X-WorkSphere-Signature, in: header, required: true, schema: { type: string }, description: 'HMAC-SHA256 hex of the raw request body, optionally prefixed with sha256=' }
       requestBody:
         required: true
         content:
           application/json:
-            schema:
-              type: object
-              required: [id, type]
-              properties:
-                id: { type: string, description: 'Stable event id, used for dedup' }
-                type: { type: string, example: task.created }
-                organizationId: { type: string, format: uuid }
+            schema: { $ref: '#/components/schemas/InboundWebhookEvent' }
+            example: { id: evt_example_001, type: task.created, organizationId: 22222222-2222-4222-8222-222222222222 }
       responses:
-        '200': { description: 'Processed, or { deduped: true } for a replayed event id' }
-        '400': { description: Invalid JSON, or missing id/type }
-        '401': { description: Bad or missing signature }
-        '503': { description: 'Inbound webhooks not configured (WEBHOOK_NOT_CONFIGURED)' }
+        '200':
+          description: 'Processed ({ deduped: false }), or { deduped: true } for a replayed event id'
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { type: object, required: [deduped], properties: { deduped: { type: boolean, example: false } } } } }
+              examples:
+                processed: { value: { success: true, data: { deduped: false } } }
+                replayed: { value: { success: true, data: { deduped: true } } }
+        '400': { description: 'Invalid JSON, or missing id/type', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '401': { description: 'Bad or missing signature', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '503':
+          description: 'Inbound webhooks not configured (WEBHOOK_NOT_CONFIGURED)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              example: { success: false, error: { code: WEBHOOK_NOT_CONFIGURED, message: 'Inbound webhooks are not configured' } }
   /webhooks/stripe:
     post:
       tags: [Billing]
@@ -655,8 +1461,10 @@ paths:
         Handles checkout.session.completed (plan 'pro', status 'active'),
         customer.subscription.updated and customer.subscription.deleted
         (status/plan updated idempotently). A replayed event id returns
-        200 { deduped: true } without re-applying. Stripe test mode only —
-        no real money is ever taken.
+        200 { deduped: true } without re-applying. Unknown event types
+        (and events without an org id) are acknowledged and recorded
+        but apply nothing. Stripe test mode only — no real money is
+        ever taken.
       parameters:
         - { name: Stripe-Signature, in: header, required: true, schema: { type: string }, description: 'Stripe signature header (t=…,v1=…)' }
       requestBody:
@@ -666,10 +1474,28 @@ paths:
             schema:
               type: object
               description: A Stripe Event object (raw JSON, verified, not parsed by express.json first)
+            example: { id: evt_test_123, type: checkout.session.completed, data: { object: { metadata: { orgId: 22222222-2222-4222-8222-222222222222 }, customer: cus_test_123, subscription: sub_test_123 } } }
       responses:
-        '200': { description: '{ received: true }, or { deduped: true } for a replayed event id' }
-        '400': { description: 'Bad or missing signature (INVALID_STRIPE_SIGNATURE)' }
-        '503': { description: 'Stripe webhooks not configured (BILLING_NOT_CONFIGURED — STRIPE_WEBHOOK_SECRET unset)' }
+        '200':
+          description: '{ received: true }, or { deduped: true } for a replayed event id'
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { type: object, properties: { received: { type: boolean, example: true }, deduped: { type: boolean, example: false } } } } }
+              examples:
+                received: { value: { success: true, data: { received: true } } }
+                replayed: { value: { success: true, data: { deduped: true } } }
+        '400':
+          description: 'Bad or missing signature (INVALID_STRIPE_SIGNATURE)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              example: { success: false, error: { code: INVALID_STRIPE_SIGNATURE, message: 'Stripe webhook signature verification failed' } }
+        '503':
+          description: 'Stripe webhooks not configured (BILLING_NOT_CONFIGURED — STRIPE_WEBHOOK_SECRET unset)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              example: { success: false, error: { code: BILLING_NOT_CONFIGURED, message: 'Billing webhooks are not configured in this environment: STRIPE_WEBHOOK_SECRET is not set.' } }
   /organizations/{orgId}/billing/checkout:
     post:
       tags: [Billing]
@@ -693,12 +1519,25 @@ paths:
                 email: { type: string, format: email, description: 'Defaults to the caller’s email' }
                 successUrl: { type: string, format: uri, description: 'Defaults to <frontend>/dashboard?billing=success' }
                 cancelUrl: { type: string, format: uri, description: 'Defaults to <frontend>/dashboard?billing=cancelled' }
+            example: { email: alice@example.test }
       responses:
-        '200': { description: '{ checkoutUrl, sessionId }', content: { application/json: { schema: { type: object, properties: { success: { type: boolean }, data: { $ref: '#/components/schemas/CheckoutResponse' } } } } } }
-        '401': { description: Invalid or expired access token }
-        '403': { description: Not org_owner }
-        '404': { description: Organisation not found }
-        '503': { description: 'Billing not configured (BILLING_NOT_CONFIGURED — STRIPE_SECRET_KEY or STRIPE_PRO_PRICE_ID unset)' }
+        '200':
+          description: '{ checkoutUrl, sessionId }'
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { $ref: '#/components/schemas/CheckoutResponse' } } }
+              example: { success: true, data: { checkoutUrl: 'https://checkout.stripe.com/c/pay/cs_test_abc123', sessionId: cs_test_abc123 } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Not org_owner', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '404': { description: 'Organisation not found', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503':
+          description: 'Billing not configured (BILLING_NOT_CONFIGURED — STRIPE_SECRET_KEY or STRIPE_PRO_PRICE_ID unset)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              example: { success: false, error: { code: BILLING_NOT_CONFIGURED, message: 'Billing is not configured in this environment: Stripe test mode needs STRIPE_SECRET_KEY (and STRIPE_PRO_PRICE_ID). No checkout was created.' } }
   /organizations/{orgId}/billing/subscription:
     get:
       tags: [Billing]
@@ -707,80 +1546,158 @@ paths:
       description: Returns the stored plan/status. Defaults to plan 'free', status 'none' when nothing is stored — this endpoint works even when Stripe is not configured.
       parameters: [{ name: orgId, in: path, required: true, schema: { type: string, format: uuid } }]
       responses:
-        '200': { description: Billing state, content: { application/json: { schema: { type: object, properties: { success: { type: boolean }, data: { $ref: '#/components/schemas/BillingSubscription' } } } } } }
-        '401': { description: Invalid or expired access token }
-        '403': { description: Not org_owner }
-        '404': { description: Organisation not found }
+        '200':
+          description: Billing state
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { $ref: '#/components/schemas/BillingSubscription' } } }
+              example: { success: true, data: { plan: free, status: none } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Not org_owner', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '404': { description: 'Organisation not found', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
   /organizations/{orgId}/analytics/project-health:
     get:
       tags: [Analytics]
       security: [{ bearerAuth: [] }]
       summary: Project health for an organisation
-      description: Proxied from the FastAPI analytics service. Returns 503 ANALYTICS_UNAVAILABLE when the analytics service is down.
+      description: |
+        Proxied from the FastAPI analytics service (see
+        openapi/analytics.yaml): the Node API collects the
+        organisation's tasks and POSTs them to
+        POST /api/v1/analytics/project-health on the FastAPI service
+        with the X-Service-Key header. Returns 503
+        ANALYTICS_UNAVAILABLE when the analytics service is down,
+        unconfigured or times out. A done task's updatedAt date is
+        used as its completion-date proxy (the store has no
+        completed_at column).
       parameters: [{ name: orgId, in: path, required: true, schema: { type: string, format: uuid } }]
       responses:
-        '200': { description: Project health, content: { application/json: { schema: { type: object, properties: { success: { type: boolean }, data: { $ref: '#/components/schemas/ProjectHealth' } } } } } }
-        '401': { description: Invalid or expired access token }
-        '403': { description: Not a member of this organisation }
-        '404': { description: Organisation not found }
-        '429': { description: Rate limited, content: { application/json: { schema: { $ref: '#/components/schemas/RateLimited' } } } }
-        '503': { description: 'Analytics service unavailable (ANALYTICS_UNAVAILABLE)', content: { application/json: { schema: { $ref: '#/components/schemas/ApiError' } } } }
+        '200':
+          description: Project health
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { $ref: '#/components/schemas/ProjectHealth' } } }
+              example:
+                success: true
+                data: { total_tasks: 12, done_tasks: 7, overdue_tasks: 1, completion_rate: 0.5833, overdue_rate: 0.0833, health: at-risk }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Not a member of this organisation', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503':
+          description: 'Analytics service unavailable (ANALYTICS_UNAVAILABLE)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              example: { success: false, error: { code: ANALYTICS_UNAVAILABLE, message: 'Analytics service is unavailable' } }
   /organizations/{orgId}/analytics/workload:
     get:
       tags: [Analytics]
       security: [{ bearerAuth: [] }]
       summary: Workload by assignee for an organisation
-      description: Proxied from the FastAPI analytics service. Returns 503 ANALYTICS_UNAVAILABLE when the analytics service is down.
+      description: Proxied from the FastAPI analytics service (see openapi/analytics.yaml). Returns 503 ANALYTICS_UNAVAILABLE when the analytics service is down, unconfigured or times out.
       parameters: [{ name: orgId, in: path, required: true, schema: { type: string, format: uuid } }]
       responses:
-        '200': { description: Workload by assignee, content: { application/json: { schema: { type: object, properties: { success: { type: boolean }, data: { $ref: '#/components/schemas/Workload' } } } } } }
-        '401': { description: Invalid or expired access token }
-        '403': { description: Not a member of this organisation }
-        '404': { description: Organisation not found }
-        '429': { description: Rate limited, content: { application/json: { schema: { $ref: '#/components/schemas/RateLimited' } } } }
-        '503': { description: 'Analytics service unavailable (ANALYTICS_UNAVAILABLE)', content: { application/json: { schema: { $ref: '#/components/schemas/ApiError' } } } }
+        '200':
+          description: Workload by assignee
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { $ref: '#/components/schemas/Workload' } } }
+              example:
+                success: true
+                data: { by_assignee: { '11111111-1111-4111-8111-111111111111': { total: 5, done: 3, in_progress: 1, overdue: 0 }, unassigned: { total: 2, done: 0, in_progress: 0, overdue: 1 } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Not a member of this organisation', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503':
+          description: 'Analytics service unavailable (ANALYTICS_UNAVAILABLE)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              example: { success: false, error: { code: ANALYTICS_UNAVAILABLE, message: 'Analytics service is unavailable' } }
   /organizations/{orgId}/analytics/cycle-time:
     get:
       tags: [Analytics]
       security: [{ bearerAuth: [] }]
       summary: Cycle time for an organisation
-      description: Proxied from the FastAPI analytics service. average_days and median_days are null when no tasks are completed. Returns 503 ANALYTICS_UNAVAILABLE when the analytics service is down.
+      description: Proxied from the FastAPI analytics service (see openapi/analytics.yaml). average_days and median_days are null when no tasks are completed. Returns 503 ANALYTICS_UNAVAILABLE when the analytics service is down, unconfigured or times out.
       parameters: [{ name: orgId, in: path, required: true, schema: { type: string, format: uuid } }]
       responses:
-        '200': { description: Cycle time, content: { application/json: { schema: { type: object, properties: { success: { type: boolean }, data: { $ref: '#/components/schemas/CycleTime' } } } } } }
-        '401': { description: Invalid or expired access token }
-        '403': { description: Not a member of this organisation }
-        '404': { description: Organisation not found }
-        '429': { description: Rate limited, content: { application/json: { schema: { $ref: '#/components/schemas/RateLimited' } } } }
-        '503': { description: 'Analytics service unavailable (ANALYTICS_UNAVAILABLE)', content: { application/json: { schema: { $ref: '#/components/schemas/ApiError' } } } }
+        '200':
+          description: Cycle time
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { $ref: '#/components/schemas/CycleTime' } } }
+              example: { success: true, data: { count: 7, average_days: 4.5, median_days: 4 } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Not a member of this organisation', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503':
+          description: 'Analytics service unavailable (ANALYTICS_UNAVAILABLE)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              example: { success: false, error: { code: ANALYTICS_UNAVAILABLE, message: 'Analytics service is unavailable' } }
   /organizations/{orgId}/analytics/delivery:
     get:
       tags: [Analytics]
       security: [{ bearerAuth: [] }]
       summary: Delivery metrics for an organisation
-      description: Proxied from the FastAPI analytics service. Returns 503 ANALYTICS_UNAVAILABLE when the analytics service is down.
+      description: Proxied from the FastAPI analytics service (see openapi/analytics.yaml). Returns 503 ANALYTICS_UNAVAILABLE when the analytics service is down, unconfigured or times out.
       parameters: [{ name: orgId, in: path, required: true, schema: { type: string, format: uuid } }]
       responses:
-        '200': { description: Delivery metrics, content: { application/json: { schema: { type: object, properties: { success: { type: boolean }, data: { $ref: '#/components/schemas/Delivery' } } } } } }
-        '401': { description: Invalid or expired access token }
-        '403': { description: Not a member of this organisation }
-        '404': { description: Organisation not found }
-        '429': { description: Rate limited, content: { application/json: { schema: { $ref: '#/components/schemas/RateLimited' } } } }
-        '503': { description: 'Analytics service unavailable (ANALYTICS_UNAVAILABLE)', content: { application/json: { schema: { $ref: '#/components/schemas/ApiError' } } } }
+        '200':
+          description: Delivery metrics
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { $ref: '#/components/schemas/Delivery' } } }
+              example:
+                success: true
+                data: { total: 12, completed: 7, on_time: 6, late: 1, on_time_rate: 0.8571, throughput: { last_7_days: 2, last_28_days: 7 }, average_days: 4.5, median_days: 4 }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Not a member of this organisation', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503':
+          description: 'Analytics service unavailable (ANALYTICS_UNAVAILABLE)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              example: { success: false, error: { code: ANALYTICS_UNAVAILABLE, message: 'Analytics service is unavailable' } }
   /organizations/{orgId}/jobs:
     get:
       tags: [Jobs]
       security: [{ bearerAuth: [] }]
       summary: Job queue overview for an organisation
-      description: 'Queue counts plus failed jobs for the notifications and reminders queues. Roles: platform_admin, org_owner, project_manager. A member with another role gets 403; a non-member gets 403 and a missing organisation 404.'
+      description: 'Queue counts plus failed jobs for the notifications and reminders queues. Roles: platform_admin, org_owner, project_manager. A member with another role gets 403; a non-member (or a missing organisation) also gets 403.'
       parameters: [{ name: orgId, in: path, required: true, schema: { type: string, format: uuid } }]
       responses:
-        '200': { description: Queue counts and failed jobs, content: { application/json: { schema: { type: object, properties: { success: { type: boolean }, data: { $ref: '#/components/schemas/JobsOverview' } } } } } }
-        '401': { description: Invalid or expired access token }
-        '403': { description: Not a member of this organisation, or role may not view job queues }
-        '404': { description: Organisation not found }
-        '429': { description: Rate limited, content: { application/json: { schema: { $ref: '#/components/schemas/RateLimited' } } } }
-        '500': { description: 'Queue failure (for example Redis unreachable when BullMQ is in use)', content: { application/json: { schema: { $ref: '#/components/schemas/ApiError' } } } }
+        '200':
+          description: Queue counts and failed jobs
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { $ref: '#/components/schemas/JobsOverview' } } }
+              example:
+                success: true
+                data:
+                  queues:
+                    notifications: { waiting: 2, active: 0, completed: 15, failed: 1, delayed: 0 }
+                    reminders: { waiting: 0, active: 0, completed: 3, failed: 0, delayed: 1 }
+                  failed:
+                    notifications: [{ id: notif_example_1, name: notification, attemptsMade: 3, failedReason: 'SMTP connection failed', state: failed }]
+                    reminders: []
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Not a member of this organisation, or role may not view job queues', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500':
+          description: 'Queue failure (for example Redis unreachable when BullMQ is in use)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              example: { success: false, error: { code: INTERNAL_ERROR, message: 'Something went wrong' } }
   /organizations/{orgId}/jobs/{jobId}/retry:
     post:
       tags: [Jobs]
@@ -798,29 +1715,94 @@ paths:
               type: object
               properties:
                 queue: { type: string, enum: [notifications, reminders], default: notifications }
+            example: { queue: notifications }
       responses:
-        '200': { description: 'Returns { retried: true, jobId, queue }', content: { application/json: { schema: { type: object, properties: { success: { type: boolean }, data: { type: object, properties: { retried: { type: boolean }, jobId: { type: string }, queue: { type: string } } } } } } } }
-        '400': { description: 'Unknown queue name', content: { application/json: { schema: { $ref: '#/components/schemas/ApiError' } } } }
-        '401': { description: Invalid or expired access token }
-        '403': { description: Not a member of this organisation, or role may not retry jobs (org_owner only) }
-        '404': { description: Organisation not found, or job not found / not failed }
-        '429': { description: Rate limited, content: { application/json: { schema: { $ref: '#/components/schemas/RateLimited' } } } }
-        '500': { description: 'Queue failure (for example Redis unreachable when BullMQ is in use)', content: { application/json: { schema: { $ref: '#/components/schemas/ApiError' } } } }
-  /analytics/delivery:
-    post:
-      tags: [Analytics]
-      summary: Delivery metrics (FastAPI analytics service)
-      description: 'Served by the FastAPI analytics service (http://localhost:8000), not the Node API. Service-to-service auth: X-Service-Key header, checked against SERVICE_API_KEY. On-time means completed on or before the task''s due date; throughput counts tasks completed in the last 7 / 28 days before reference_date.'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                tasks: { type: array, items: { $ref: '#/components/schemas/TaskInput' } }
-                reference_date: { type: string, format: date, description: Defaults to today; overdue and throughput are measured against this date }
+        '200':
+          description: 'Returns { retried: true, jobId, queue }'
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { type: object, required: [retried, jobId, queue], properties: { retried: { type: boolean, example: true }, jobId: { type: string, example: notif_example_1 }, queue: { type: string, example: notifications } } } } }
+              example: { success: true, data: { retried: true, jobId: notif_example_1, queue: notifications } }
+        '400':
+          description: 'Unknown queue name'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              example: { success: false, error: { code: VALIDATION_ERROR, message: 'Unknown queue: email' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Not a member of this organisation, or role may not retry jobs (org_owner only)', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '404': { description: 'Job not found or not failed', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500':
+          description: 'Queue failure (for example Redis unreachable when BullMQ is in use)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              example: { success: false, error: { code: INTERNAL_ERROR, message: 'Something went wrong' } }
+  /health:
+    get:
+      tags: [Docs]
+      servers: [{ url: http://localhost:4000 }]
+      summary: Node API health (top-level, not under /api/v1)
+      description: Public, no JWT, not rate limited. Used by Docker healthchecks and the e2e webServer wait.
       responses:
-        '200': { description: Delivery metrics, content: { application/json: { schema: { type: object, properties: { success: { type: boolean }, data: { $ref: '#/components/schemas/Delivery' } } } } } }
-        '401': { description: Invalid service key }
-        '503': { description: SERVICE_API_KEY is not configured }
+        '200':
+          description: '{ status: "ok" }'
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { type: object, required: [status], properties: { status: { type: string, example: ok } } } } }
+              example: { success: true, data: { status: ok } }
+  /ready:
+    get:
+      tags: [Docs]
+      servers: [{ url: http://localhost:4000 }]
+      summary: Node API readiness (top-level, not under /api/v1)
+      description: Public, no JWT, not rate limited. `db` reports which store is active ('memory' or 'postgres'); `uptimeSec` is process uptime in seconds.
+      responses:
+        '200':
+          description: '{ status: "ready", db, uptimeSec }'
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { type: object, required: [status, db, uptimeSec], properties: { status: { type: string, example: ready }, db: { type: string, example: memory, description: "'memory' or 'postgres'" }, uptimeSec: { type: integer, example: 42 } } } } }
+              example: { success: true, data: { status: ready, db: memory, uptimeSec: 42 } }
+  /api-docs:
+    get:
+      tags: [Docs]
+      servers: [{ url: http://localhost:4000 }]
+      summary: Swagger UI for this spec (top-level, not under /api/v1)
+      description: |
+        Public, no JWT, not rate limited. Serves the Swagger UI bundle,
+        which fetches the spec from GET /openapi.yaml — the page always
+        shows the spec as committed. GET /api-docs (no trailing slash)
+        redirects (301) to /api-docs/. If the spec file is missing the
+        endpoint returns 503 DOCS_UNAVAILABLE.
+      responses:
+        '200':
+          description: Swagger UI HTML
+          content:
+            text/html:
+              schema: { type: string, description: 'Swagger UI page (contains a <div id="swagger-ui"> element)' }
+        '503':
+          description: 'Spec file missing (DOCS_UNAVAILABLE)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              example: { success: false, error: { code: DOCS_UNAVAILABLE, message: 'API documentation is not available' } }
+  /openapi.yaml:
+    get:
+      tags: [Docs]
+      servers: [{ url: http://localhost:4000 }]
+      summary: The raw OpenAPI spec (top-level, not under /api/v1)
+      description: Public, no JWT, not rate limited. Returns openapi/openapi.yaml as committed. If the spec file is missing the endpoint returns 503 DOCS_UNAVAILABLE.
+      responses:
+        '200':
+          description: OpenAPI 3.0.3 YAML
+          content:
+            text/yaml:
+              schema: { type: string, description: 'The OpenAPI spec YAML' }
+        '503':
+          description: 'Spec file missing (DOCS_UNAVAILABLE)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              example: { success: false, error: { code: DOCS_UNAVAILABLE, message: 'API documentation is not available' } }

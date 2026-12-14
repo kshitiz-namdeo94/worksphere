@@ -1,0 +1,311 @@
+openapi: 3.0.3
+info:
+  title: WorkSphere Analytics
+  version: 0.1.0
+  description: |
+    FastAPI analytics service (Step 3, Assessment 06) — the second
+    WorkSphere service. It is independently deployable, receives task
+    data as input, and returns computed metrics; it never owns
+    authoritative business data.
+
+    ## Relationship to the Node API
+    The Node API (documented in `openapi/openapi.yaml`, served at
+    http://localhost:4000/api-docs) proxies analytics: its
+    GET /organizations/{orgId}/analytics/{project-health,workload,
+    cycle-time,delivery} endpoints collect the organisation's tasks
+    and POST them here with the X-Service-Key header. Clients talk
+    to the Node API; they only call this service directly for
+    debugging or for a service-to-service integration. The Node spec
+    does not duplicate these endpoints — this file is the single
+    source of truth for them.
+
+    ## Authentication
+    Service-to-service only: every /api/v1/analytics/* endpoint
+    requires the `X-Service-Key` header, checked against the
+    SERVICE_API_KEY environment variable at request time. A missing
+    or wrong key is 401. When SERVICE_API_KEY itself is unset, the
+    service answers 503 (it is not configured) — the same 503 the
+    Node proxy surfaces as ANALYTICS_UNAVAILABLE. /health and /ready
+    are public (no key).
+
+    ## Response envelope
+    Success: `{ "success": true, "data": <payload> }`. Errors are
+    FastAPI's default shape, `{ "detail": "<message>" }` — note this
+    differs from the Node API's `{ success: false, error: { code,
+    message } }` envelope. Validation failures are 422 with
+    FastAPI's detail list. A done task's `completed_at` is the date
+    it was completed; the Node proxy sends the task's `updatedAt`
+    date as the proxy because the store has no completed_at column.
+
+    ## Definitions
+    - Overdue: a task with a due_date before reference_date whose
+      status is not `done`. reference_date defaults to today.
+    - On time: completed on or before its due date. Late: completed
+      after its due date. Tasks completed without a due date or a
+      completed_at count as neither on time nor late.
+    - Throughput: tasks completed in the last 7 / 28 days before
+      reference_date (inclusive, future completions excluded).
+    - Health: `healthy` when overdue_rate < 0.1 and completion_rate
+      >= 0.5; `at-risk` when overdue_rate < 0.3; otherwise `critical`.
+    - Cycle time: whole days between created_at and completed_at,
+      only for done tasks that have both dates; null averages when
+      no such task exists.
+
+    ## Documentation
+    When the service is running, FastAPI serves its own interactive
+    docs at http://localhost:8000/docs (Swagger UI) and
+    http://localhost:8000/redoc.
+servers:
+  - url: http://localhost:8000
+    description: FastAPI analytics service.
+tags:
+  - { name: Analytics, description: Metric endpoints (X-Service-Key required) }
+  - { name: Docs, description: Health and readiness }
+components:
+  securitySchemes:
+    serviceKey:
+      type: apiKey
+      in: header
+      name: X-Service-Key
+      description: Service-to-service key, checked against SERVICE_API_KEY.
+  schemas:
+    TaskInput:
+      type: object
+      description: One task as sent to the analytics service.
+      required: [id, title, status]
+      properties:
+        id: { type: string, example: 44444444-4444-4444-8444-444444444444 }
+        title: { type: string, example: Design homepage }
+        status: { type: string, enum: [todo, in_progress, in_review, done, blocked] }
+        assignee: { type: string, nullable: true, example: 11111111-1111-4111-8111-111111111111, description: 'Assignee user id, or null' }
+        due_date: { type: string, format: date, nullable: true, example: '2026-12-20' }
+        created_at: { type: string, format: date, nullable: true, example: '2026-12-01' }
+        completed_at: { type: string, format: date, nullable: true, example: '2026-12-04', description: 'Date the task was completed; null unless done' }
+    AnalyticsRequest:
+      type: object
+      description: The request body for all four metric endpoints.
+      properties:
+        tasks:
+          type: array
+          items: { $ref: '#/components/schemas/TaskInput' }
+          default: []
+        reference_date:
+          type: string
+          format: date
+          description: 'Defaults to today; overdue and throughput are measured against this date.'
+          example: '2026-12-05'
+      example:
+        tasks:
+          - { id: 44444444-4444-4444-8444-444444444444, title: Design homepage, status: done, assignee: 11111111-1111-4111-8111-111111111111, due_date: '2026-12-20', created_at: '2026-12-01', completed_at: '2026-12-04' }
+          - { id: 55555555-5555-4555-8555-555555555555, title: Write copy, status: todo, assignee: null, due_date: '2026-12-03', created_at: '2026-12-01', completed_at: null }
+        reference_date: '2026-12-05'
+    ProjectHealth:
+      type: object
+      required: [total_tasks, done_tasks, overdue_tasks, completion_rate, overdue_rate, health]
+      properties:
+        total_tasks: { type: integer, example: 12 }
+        done_tasks: { type: integer, example: 7 }
+        overdue_tasks: { type: integer, example: 1 }
+        completion_rate: { type: number, example: 0.5833, description: 'done / total, rounded to 4 decimals; 0 when there are no tasks' }
+        overdue_rate: { type: number, example: 0.0833, description: 'overdue / total, rounded to 4 decimals; 0 when there are no tasks' }
+        health: { type: string, enum: [healthy, at-risk, critical] }
+    Workload:
+      type: object
+      required: [by_assignee]
+      properties:
+        by_assignee:
+          type: object
+          description: Keyed by assignee id, or 'unassigned' for tasks with no assignee
+          additionalProperties:
+            type: object
+            required: [total, done, in_progress, overdue]
+            properties:
+              total: { type: integer, example: 5 }
+              done: { type: integer, example: 3 }
+              in_progress: { type: integer, example: 1 }
+              overdue: { type: integer, example: 0 }
+          example:
+            '11111111-1111-4111-8111-111111111111': { total: 5, done: 3, in_progress: 1, overdue: 0 }
+            unassigned: { total: 2, done: 0, in_progress: 0, overdue: 1 }
+    CycleTime:
+      type: object
+      required: [count, average_days, median_days]
+      properties:
+        count: { type: integer, example: 7, description: Completed tasks with both created_at and completed_at }
+        average_days: { type: number, nullable: true, example: 4.5, description: null when no tasks are completed }
+        median_days: { type: number, nullable: true, example: 4, description: null when no tasks are completed }
+    Delivery:
+      type: object
+      required: [total, completed, on_time, late, on_time_rate, throughput, average_days, median_days]
+      properties:
+        total: { type: integer, example: 12 }
+        completed: { type: integer, example: 7 }
+        on_time: { type: integer, example: 6, description: Completed on or before their due date }
+        late: { type: integer, example: 1, description: Completed after their due date }
+        on_time_rate: { type: number, example: 0.8571, description: 'on_time / completed, rounded to 4 decimals; 0 when nothing is completed' }
+        throughput:
+          type: object
+          required: [last_7_days, last_28_days]
+          properties:
+            last_7_days: { type: integer, example: 2 }
+            last_28_days: { type: integer, example: 7 }
+        average_days: { type: number, nullable: true, example: 4.5, description: null when no tasks are completed }
+        median_days: { type: number, nullable: true, example: 4, description: null when no tasks are completed }
+    FastApiError:
+      type: object
+      description: FastAPI's default error shape (differs from the Node API's error envelope).
+      required: [detail]
+      properties:
+        detail:
+          oneOf:
+            - { type: string, example: 'Invalid service key' }
+            - type: array
+              description: Validation errors (422) — one entry per failed field.
+              items:
+                type: object
+                properties:
+                  loc: { type: array, items: { type: string }, example: ['body', 'tasks', 0, 'status'] }
+                  msg: { type: string, example: 'String should match pattern "^(todo|in_progress|in_review|done|blocked)$"' }
+                  type: { type: string, example: string_pattern_mismatch }
+  responses:
+    Unauthorized:
+      description: 'Missing or wrong X-Service-Key.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/FastApiError' }
+          example: { detail: 'Invalid service key' }
+    ServiceKeyNotConfigured:
+      description: 'SERVICE_API_KEY is not set in the service environment.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/FastApiError' }
+          example: { detail: 'SERVICE_API_KEY is not configured' }
+    ValidationError:
+      description: 'Request body failed Pydantic validation (for example an unknown task status).'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/FastApiError' }
+          example:
+            detail:
+              - { loc: ['body', 'tasks', 0, 'status'], msg: 'String should match pattern "^(todo|in_progress|in_review|done|blocked)$"', type: string_pattern_mismatch }
+paths:
+  /health:
+    get:
+      tags: [Docs]
+      summary: Analytics service health
+      description: Public, no service key.
+      responses:
+        '200':
+          description: '{ status: "ok" }'
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { type: object, required: [status], properties: { status: { type: string, example: ok } } } } }
+              example: { success: true, data: { status: ok } }
+  /ready:
+    get:
+      tags: [Docs]
+      summary: Analytics service readiness
+      description: Public, no service key. `service_key_configured` reports whether SERVICE_API_KEY is set.
+      responses:
+        '200':
+          description: '{ status: "ready", service_key_configured }'
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { type: object, required: [status, service_key_configured], properties: { status: { type: string, example: ready }, service_key_configured: { type: boolean, example: true } } } } }
+              example: { success: true, data: { status: ready, service_key_configured: true } }
+  /api/v1/analytics/project-health:
+    post:
+      tags: [Analytics]
+      security: [{ serviceKey: [] }]
+      summary: Project health for a set of tasks
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AnalyticsRequest' }
+            example:
+              tasks:
+                - { id: 44444444-4444-4444-8444-444444444444, title: Design homepage, status: done, assignee: 11111111-1111-4111-8111-111111111111, due_date: '2026-12-20', created_at: '2026-12-01', completed_at: '2026-12-04' }
+                - { id: 55555555-5555-4555-8555-555555555555, title: Write copy, status: todo, assignee: null, due_date: '2026-12-03', created_at: '2026-12-01', completed_at: null }
+              reference_date: '2026-12-05'
+      responses:
+        '200':
+          description: Project health
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { $ref: '#/components/schemas/ProjectHealth' } } }
+              example:
+                success: true
+                data: { total_tasks: 2, done_tasks: 1, overdue_tasks: 1, completion_rate: 0.5, overdue_rate: 0.5, health: critical }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '503': { $ref: '#/components/responses/ServiceKeyNotConfigured' }
+  /api/v1/analytics/workload:
+    post:
+      tags: [Analytics]
+      security: [{ serviceKey: [] }]
+      summary: Workload by assignee for a set of tasks
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AnalyticsRequest' }
+      responses:
+        '200':
+          description: Workload by assignee
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { $ref: '#/components/schemas/Workload' } } }
+              example:
+                success: true
+                data:
+                  by_assignee:
+                    '11111111-1111-4111-8111-111111111111': { total: 1, done: 1, in_progress: 0, overdue: 0 }
+                    unassigned: { total: 1, done: 0, in_progress: 0, overdue: 1 }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '503': { $ref: '#/components/responses/ServiceKeyNotConfigured' }
+  /api/v1/analytics/cycle-time:
+    post:
+      tags: [Analytics]
+      security: [{ serviceKey: [] }]
+      summary: Cycle time for a set of tasks
+      description: Whole days between created_at and completed_at, only for done tasks that have both dates.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AnalyticsRequest' }
+      responses:
+        '200':
+          description: Cycle time
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { $ref: '#/components/schemas/CycleTime' } } }
+              example: { success: true, data: { count: 1, average_days: 3, median_days: 3 } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '503': { $ref: '#/components/responses/ServiceKeyNotConfigured' }
+  /api/v1/analytics/delivery:
+    post:
+      tags: [Analytics]
+      security: [{ serviceKey: [] }]
+      summary: Delivery metrics for a set of tasks
+      description: On-time means completed on or before the task's due date; throughput counts tasks completed in the last 7 / 28 days before reference_date.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AnalyticsRequest' }
+      responses:
+        '200':
+          description: Delivery metrics
+          content:
+            application/json:
+              schema: { type: object, required: [success, data], properties: { success: { type: boolean, example: true }, data: { $ref: '#/components/schemas/Delivery' } } }
+              example:
+                success: true
+                data: { total: 2, completed: 1, on_time: 1, late: 0, on_time_rate: 1.0, throughput: { last_7_days: 1, last_28_days: 1 }, average_days: 3, median_days: 3 }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '503': { $ref: '#/components/responses/ServiceKeyNotConfigured' }

@@ -23,6 +23,21 @@ jobs:
         working-directory: analytics
       - run: python -m pytest -q --cov=app --cov-report=term
         working-directory: analytics
+  docs:
+    # Assessment 13: the OpenAPI specs must stay valid on every push.
+    # openapi-spec-validator is installed on the fly (not in
+    # analytics/requirements.txt — it is a docs check, not a runtime
+    # or test dependency of the service). The same two commands were
+    # run locally and print "OK" for both specs; the docs routes
+    # themselves are covered by backend/tests/docs.test.ts in the
+    # backend job.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install pyyaml openapi-spec-validator
+      - run: python -m openapi_spec_validator openapi/openapi.yaml openapi/analytics.yaml
   frontend-tests:
     # Assessment 12: frontend component tests (Jest + React Testing Library).
     runs-on: ubuntu-latest

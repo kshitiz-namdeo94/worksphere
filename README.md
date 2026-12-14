@@ -280,9 +280,16 @@ and verify a backup restore before going live.
 
 ## API docs
 
-- OpenAPI spec (Step 5, v0.5.0): `openapi/openapi.yaml`
+- API guide (Step 9): `docs/API_GUIDE.md` — auth, pagination, rate
+  limits, errors, versioning, analytics flow, webhooks, worked curl
+  journey (every example run against a live local API).
+- OpenAPI spec (Step 9, v0.6.0): `openapi/openapi.yaml` (Node API)
+  and `openapi/analytics.yaml` (FastAPI analytics service).
+- Swagger UI (when the API is running): http://localhost:4000/api-docs
+  (raw spec: http://localhost:4000/openapi.yaml).
 - Evidence reports: `docs/evidence/step-01-foundation.md`,
   `docs/evidence/step-02-full-api.md`, `docs/evidence/step-03-analytics.md`,
   `docs/evidence/step-04-realtime-jobs.md`,
-  `docs/evidence/step-05-integrations.md`
+  `docs/evidence/step-05-integrations.md`,
+  `docs/evidence/step-09-api-docs.md`
 - FastAPI docs (when running): http://localhost:8000/docs

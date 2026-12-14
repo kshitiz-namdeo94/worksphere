@@ -7,6 +7,7 @@ import { errorHandler } from './errors';
 import { apiRateLimiter, authRateLimiter } from './middleware/rateLimit';
 import { accessLog, requestId } from './middleware/requestId';
 import { authRoutes } from './routes/auth';
+import { docsRoutes } from './routes/docs';
 import { analyticsRoutes } from './routes/analytics';
 import { jobRoutes } from './routes/jobs';
 import { orgRoutes } from './routes/organizations';
@@ -59,6 +60,11 @@ export function createApp(store: Store, options: AppOptions = {}): Express {
 
   app.get('/health', (_req, res) => res.json({ success: true, data: { status: 'ok' } }));
   app.get('/ready', (_req, res) => res.json({ success: true, data: { status: 'ready', db: store.kind, uptimeSec: Math.round(process.uptime()) } }));
+
+  // API documentation (Assessment 13): Swagger UI at /api-docs, raw spec
+  // at /openapi.yaml. Public and unthrottled; a missing spec file is a
+  // 503 from the docs router, never a crash.
+  app.use(docsRoutes());
 
   // Rate limiting (Step 2): stricter on auth (credential guessing), then
   // API-wide. 429s use the standard { success:false, error:{code:'RATE_LIMITED'} } shape.
