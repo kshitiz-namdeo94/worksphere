@@ -1,11 +1,11 @@
 # WorkSphere
 
 Multi-Tenant Project Management & Workflow Automation Platform.
-Step 6 Docker and environments — Assessment 09. The API works in-memory
+Step 8 Testing strategy — Assessment 12. The API works in-memory
 when no database is configured, with real PostgreSQL migrations and a
 CI job that runs the integration tests against a real postgres:16.
 
-> **Status:** Step 6. Working: Next.js 14.2.35 frontend (including an
+> **Status:** Step 8. Working: Next.js 14.2.35 frontend (including an
 > Analytics section on the project page showing project health, workload
 > by assignee, cycle time, and delivery, plus live task updates over
 > Socket.IO with a Live/Offline indicator, attachment file upload/download
@@ -40,7 +40,11 @@ CI job that runs the integration tests against a real postgres:16.
 > postgres-integration + lint + security scans + production-build checks
 > + Docker builds with compose config validation, plus a manual deploy
 > skeleton with a production approval gate — see "CI" and "Deploy"
-> below). Not yet built:
+> below), and a testing strategy (Assessment 12 — see "Tests" below and
+> `TESTING.md`): frontend component tests (Jest + React Testing Library),
+> Playwright end-to-end tests for the full user journey in a real
+> browser, and coverage reporting (backend 68%, Python 82%, frontend
+> 58% statements). Not yet built:
 > production deployment. That is a later assessment — it is omitted, not
 > mocked.
 
@@ -204,12 +208,19 @@ results: `docs/evidence/step-05-integrations.md`.
 ## Tests
 
 ```bash
-cd backend && npm test            # Jest + Supertest (see docs/evidence/step-05-integrations.md for the Step 5 counts)
-cd analytics && python3 -m pytest -q
+cd backend && npm test            # Jest + Supertest (64 passed, 5 skipped locally)
+cd backend && npm run test:coverage   # same suite with coverage (thresholds 65/45/60/65)
+cd analytics && python3 -m pytest -q --cov=app --cov-report=term   # pytest, 20 passed, 82% coverage
 cd analytics && python -m app.processing <input.csv> <output.json>   # streaming CSV -> JSON report
 cd analytics && python -m app.benchmark    # benchmark the streaming processor
+cd frontend && npm test           # Jest + React Testing Library component tests (16 passed)
 cd frontend && npx tsc --noEmit   # typecheck (Next build: npm run build)
+cd e2e && npx playwright test     # Playwright end-to-end tests in a real browser (3 passed)
 ```
+
+Full testing story — the pyramid, what each layer covers, how to run
+each suite, and the capstone regression tests: see `TESTING.md` and
+`docs/evidence/step-08-testing.md`.
 
 Analytics test counts and benchmark numbers: see
 `docs/evidence/step-03-analytics.md`. Real-time and job-queue details
@@ -218,11 +229,11 @@ Analytics test counts and benchmark numbers: see
 webhooks, Stripe billing), their two modes, and setup steps: see
 `docs/evidence/step-05-integrations.md`.
 
-The 4 skipped backend tests are the Postgres integration suite
+The 5 skipped backend tests are the Postgres integration suite
 (`backend/tests/postgres.test.ts`): they run only when `DATABASE_URL` is
 set. In CI the `postgres-integration` job starts a postgres:16 service
-container and sets it, so the suite applies migrations 001 + 002 and the
-seed and exercises the PostgresStore against a real database.
+container and sets it, so the suite applies migrations 001 + 002 + 003
+and the seed and exercises the PostgresStore against a real database.
 
 Rate limits: auth routes 20 requests / 15 min / IP, other API routes
 300 / 15 min / IP (env: `RATE_LIMIT_AUTH_MAX`, `RATE_LIMIT_API_MAX`,
@@ -240,8 +251,10 @@ request. Full job map, including what each job checks and when it runs:
 | Job | What it checks |
 |---|---|
 | `backend` | Backend typecheck + Jest/Supertest suite |
-| `python` | Analytics pytest suite |
+| `python` | Analytics pytest suite (with coverage) |
 | `frontend-typecheck` | Frontend typecheck |
+| `frontend-tests` | Frontend component tests (Jest + React Testing Library) |
+| `e2e` | Playwright end-to-end tests in a real browser; starts the API, analytics and frontend itself, no Postgres/Redis needed |
 | `postgres-integration` | Backend suite against a real postgres:16 service container |
 | `docker-build` | Compose config validation (base + prod) + `docker compose build`; needs `backend` + `python` |
 | `lint` | Frontend `next lint`; backend `lint` (= `tsc --noEmit` — the backend has no ESLint config, so no lint tool is invented for it) |

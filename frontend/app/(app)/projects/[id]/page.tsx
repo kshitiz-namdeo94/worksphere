@@ -36,6 +36,12 @@ export default function ProjectDetailPage() {
   // Selected task: subtasks + attachments (Step 2)
   const [selectedId, setSelectedId] = useState('');
   const [selected, setSelected] = useState<Task | null>(null);
+  // Task edit (Step 8): title + status, saved with optimistic locking —
+  // the task's current version is sent, so a stale edit is rejected 409
+  // instead of silently overwriting someone else's change (capstone rule).
+  const [editTitle, setEditTitle] = useState('');
+  const [editStatus, setEditStatus] = useState('');
+  const [editMessage, setEditMessage] = useState('');
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [fileName, setFileName] = useState('');
   const [contentType, setContentType] = useState<string>(ATTACHMENT_TYPES[3]);
@@ -102,7 +108,31 @@ export default function ProjectDetailPage() {
     if (!taskId) { setSelected(null); setAttachments([]); return; }
     const detail = await apiFetch<Task>(`/tasks/${taskId}`);
     setSelected(detail);
+    setEditTitle(detail.title);
+    setEditStatus(detail.status);
+    setEditMessage('');
     setAttachments(await apiFetch<Attachment[]>(`/tasks/${taskId}/attachments`));
+  }
+
+  async function saveTaskEdit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!selected) return;
+    setEditMessage('');
+    try {
+      const updated = await apiFetch<Task>(`/tasks/${selected.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ title: editTitle, status: editStatus, version: selected.version }),
+      });
+      setSelected(updated);
+      setTasks((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+      setEditMessage('Task updated.');
+    } catch (err) {
+      // 409 STALE_TASK_VERSION: someone else changed the task first.
+      // The edit is rejected, not silently applied over their change.
+      setEditMessage(err instanceof ApiError && err.status === 409
+        ? 'This task was changed by someone else — reload the page and try again.'
+        : err instanceof Error ? err.message : 'Could not save this task.');
+    }
   }
 
   async function createTask(e: React.FormEvent) {
@@ -347,6 +377,18 @@ export default function ProjectDetailPage() {
       {selected ? (
         <section className="mt-8 rounded border bg-white p-4">
           <h2 className="text-lg font-semibold">Task: {selected.title}</h2>
+          <form onSubmit={saveTaskEdit} className="mt-3 flex flex-wrap gap-2">
+            <input aria-label="Edit task title" value={editTitle} onChange={(e) => setEditTitle(e.target.value)} required className="flex-1 rounded border px-3 py-2" />
+            <select aria-label="Edit task status" value={editStatus} onChange={(e) => setEditStatus(e.target.value)} className="rounded border px-3 py-2">
+              <option value="todo">To do</option>
+              <option value="in_progress">In progress</option>
+              <option value="in_review">In review</option>
+              <option value="done">Done</option>
+              <option value="blocked">Blocked</option>
+            </select>
+            <button className="rounded bg-slate-900 px-4 py-2 text-white">Save changes</button>
+          </form>
+          {editMessage ? <p role="status" className="mt-2 text-sm text-slate-600">{editMessage}</p> : null}
           {selected.subtasks && selected.subtasks.length > 0 ? (
             <div className="mt-2">
               <h3 className="font-medium">Subtasks</h3>

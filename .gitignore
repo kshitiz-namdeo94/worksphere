@@ -24,6 +24,7 @@ __pycache__/
 venv/
 .pytest_cache/
 coverage/
+.coverage
 *.log
 
 # OS / editor

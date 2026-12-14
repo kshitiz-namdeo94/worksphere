@@ -1,0 +1,15 @@
+{
+  "name": "worksphere-e2e",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Playwright end-to-end tests for WorkSphere (Assessment 12). Standalone project — its dependencies are intentionally isolated from the root npm workspaces so its lockfile never disturbs the backend/frontend lockfiles.",
+  "scripts": {
+    "test": "playwright test",
+    "test:headed": "playwright test --headed",
+    "test:list": "playwright test --list"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.49.1",
+    "typescript": "^5.7.2"
+  }
+}
